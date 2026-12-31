@@ -42,6 +42,8 @@ pub(crate) struct DragTracker {
     /// whether the button was released (or else the drag cancelled)
     released: Option<bool>,
     controller: Option<(SocketAddr, Instant)>,
+    /// nobody gets the files of this drag, whatever happens next
+    discarded: bool,
     /// when it was unclear whose drag it is
     ambiguous: Option<Instant>,
 }
@@ -55,11 +57,10 @@ impl DragTracker {
         if self.id != Some(id) {
             self.id = Some(id);
             self.files = None;
+            self.released = None;
             // may be the first that is heard of an ambiguous drag
             let ambiguous = self.ambiguous.take();
-            self.released = ambiguous
-                .filter(|at| at.elapsed() < SAME_CROSSING)
-                .map(|_| false);
+            self.discarded = ambiguous.is_some_and(|at| at.elapsed() < SAME_CROSSING);
         }
         match event {
             FileDrag::Files {
@@ -82,8 +83,7 @@ impl DragTracker {
                 self.released.get_or_insert(false);
             }
             FileDrag::Escaped { .. } => {
-                self.released = Some(false);
-                self.files = None;
+                self.discarded = true;
             }
         }
         self.decide()
@@ -110,11 +110,14 @@ impl DragTracker {
     pub(crate) fn discard(&mut self) {
         self.controller = None;
         self.files = None;
-        self.released = Some(false);
+        self.discarded = true;
         self.ambiguous = Some(Instant::now());
     }
 
     fn decide(&mut self) -> Option<(Recipient, Vec<PathBuf>)> {
+        if self.discarded {
+            self.files = None;
+        }
         let files = self.files.as_ref()?;
         let controller = self
             .controller
@@ -249,6 +252,8 @@ mod tests {
         t.discard();
         assert_eq!(t.handle(files(1)), None);
         assert_eq!(t.handle(RELEASED), None);
+        assert_eq!(t.returned_to(controller()), None);
+        t.controller = None;
         // the next one is not affected
         assert_eq!(t.handle(files(2)), None);
         let next = t.handle(FileDrag::Released { id: 2 }).map(|(r, _)| r);
