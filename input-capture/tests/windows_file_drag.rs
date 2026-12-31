@@ -290,7 +290,7 @@ fn files_are_identified_and_the_local_drag_ends() {
     mouse(MOUSEEVENTF_LEFTUP, 0, 0);
     sleep(Duration::from_millis(50));
     let events = drain(&mut rx);
-    check("escape cancels", matches!(events[..], [FileDrag::Files { .. }, FileDrag::Cancelled { .. }]), format!("{events:?}"));
+    check("escape cancels", matches!(events[..], [FileDrag::Files { .. }, FileDrag::Escaped { .. }]), format!("{events:?}"));
     release();
 
     // 4. released immediately, as when a remote pointer leaves this computer

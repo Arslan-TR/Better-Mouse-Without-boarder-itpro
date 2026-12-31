@@ -4,6 +4,7 @@ use futures::StreamExt;
 use input_emulation::{
     EmulationHandle, EmulationProxyEvent, InputEmulationProxy, WindowIdentifier,
 };
+use input_event::{BTN_LEFT, Event, PointerEvent};
 use lan_mouse_proto::{NOT_ENTERED, Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -43,7 +44,7 @@ pub(crate) enum EmulationEvent {
         fingerprint: String,
     },
     /// connection closed
-    /// the device controlled the pointer until it crossed the edge towards it
+    /// the device held the left button down when the pointer crossed the edge towards it
     PointerReturned {
         addr: SocketAddr,
     },
@@ -145,6 +146,8 @@ struct Peer {
     /// serial of the last time it entered this device
     serial: Option<u32>,
     entered: bool,
+    /// holds the left button down on this device
+    dragging: bool,
 }
 
 impl Peer {
@@ -154,6 +157,7 @@ impl Peer {
             last_response: Instant::now(),
             serial: None,
             entered: false,
+            dragging: false,
         }
     }
 
@@ -165,6 +169,7 @@ impl Peer {
         }
         self.serial = Some(serial);
         self.entered = true;
+        self.dragging = false;
         true
     }
 
@@ -175,6 +180,7 @@ impl Peer {
         }
         self.serial = Some(serial);
         self.entered = false;
+        self.dragging = false;
         true
     }
 
@@ -233,6 +239,9 @@ impl ListenTask {
                             }
                             ProtoEvent::Input(event) => {
                                 if peer.entered {
+                                    if let Event::Pointer(PointerEvent::Button { button: BTN_LEFT, state, .. }) = event {
+                                        peer.dragging = state != 0;
+                                    }
                                     self.emulation_proxy.consume(event, handle);
                                 } else {
                                     self.listener.reply(addr, peer.rejection()).await;
@@ -282,12 +291,17 @@ impl ListenTask {
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
                     // notify the other end that we hit a barrier (should release capture)
                     EmulationRequest::Release(addr) => {
+                        // it has to be clear whose drag it is
+                        let dragging = peers.values().filter(|p| p.dragging).count() == 1;
                         if let Some(peer) = peers.get_mut(&addr) {
+                            let dragging = std::mem::take(&mut peer.dragging) && dragging;
                             // its key-up events are no longer accepted
                             let entered = std::mem::take(&mut peer.entered);
                             self.listener.reply(addr, peer.rejection()).await;
                             if entered {
-                                self.event_tx.send(EmulationEvent::PointerReturned { addr }).expect("channel closed");
+                                if dragging {
+                                    self.event_tx.send(EmulationEvent::PointerReturned { addr }).expect("channel closed");
+                                }
                                 file_drag_identified().await;
                                 self.emulation_proxy.remove(peer.handle);
                             }

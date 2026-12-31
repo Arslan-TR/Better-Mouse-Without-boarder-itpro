@@ -105,6 +105,11 @@ pub(super) fn released(id: u32) {
     report(FileDrag::Released { id });
 }
 
+pub(super) fn escaped(id: u32) {
+    CARRYING.store(false, Ordering::SeqCst);
+    report(FileDrag::Escaped { id });
+}
+
 pub(super) fn cancelled(id: u32) {
     CARRYING.store(false, Ordering::SeqCst);
     report(FileDrag::Cancelled { id });

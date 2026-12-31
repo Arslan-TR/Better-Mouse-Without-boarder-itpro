@@ -28,9 +28,11 @@ pub enum FileDrag {
     /// The button was released while the input was captured. Can arrive before
     /// `Files`, and also if no files are dragged at all.
     Released { id: u32 },
-    /// The pointer came back or the user pressed escape.
-    /// Can arrive before `Files` as well.
+    /// The capture ended, because the pointer came back or returned to the
+    /// device that controls it. Can arrive before `Files` as well.
     Cancelled { id: u32 },
+    /// the user pressed escape
+    Escaped { id: u32 },
 }
 
 static SINK: OnceLock<UnboundedSender<FileDrag>> = OnceLock::new();

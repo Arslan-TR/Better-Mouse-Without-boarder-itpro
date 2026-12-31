@@ -24,10 +24,21 @@ pub(crate) enum Recipient {
 /// - The pointer is controlled by another device and returns to it: this device
 ///   does not get to know when the button is released, so they are sent right
 ///   away, but only to the device that controlled the pointer.
+struct Files {
+    pos: Position,
+    paths: Vec<PathBuf>,
+    emulated: bool,
+    at: Instant,
+}
+
+/// Longer than it takes to find out which files are dragged. What is further
+/// apart does not belong to the same crossing of the edge.
+const SAME_CROSSING: Duration = Duration::from_secs(1);
+
 #[derive(Default)]
 pub(crate) struct DragTracker {
     id: Option<u32>,
-    files: Option<(Position, Vec<PathBuf>, bool)>,
+    files: Option<Files>,
     /// whether the button was released (or else the drag cancelled)
     released: Option<bool>,
     controller: Option<(SocketAddr, Instant)>,
@@ -35,8 +46,10 @@ pub(crate) struct DragTracker {
 
 impl DragTracker {
     pub(crate) fn handle(&mut self, event: FileDrag) -> Option<(Recipient, Vec<PathBuf>)> {
-        let (FileDrag::Files { id, .. } | FileDrag::Released { id } | FileDrag::Cancelled { id }) =
-            event;
+        let (FileDrag::Files { id, .. }
+        | FileDrag::Released { id }
+        | FileDrag::Cancelled { id }
+        | FileDrag::Escaped { id }) = event;
         if self.id != Some(id) {
             self.id = Some(id);
             self.files = None;
@@ -48,12 +61,23 @@ impl DragTracker {
                 paths,
                 emulated,
                 ..
-            } => self.files = Some((pos, paths, emulated)),
+            } => {
+                self.files = Some(Files {
+                    pos,
+                    paths,
+                    emulated,
+                    at: Instant::now(),
+                })
+            }
             FileDrag::Released { .. } => {
                 self.released.get_or_insert(true);
             }
             FileDrag::Cancelled { .. } => {
                 self.released.get_or_insert(false);
+            }
+            FileDrag::Escaped { .. } => {
+                self.released = Some(false);
+                self.files = None;
             }
         }
         self.decide()
@@ -77,21 +101,20 @@ impl DragTracker {
     }
 
     fn decide(&mut self) -> Option<(Recipient, Vec<PathBuf>)> {
-        /// longer than it takes to find out which files are dragged
-        const SAME_CROSSING: Duration = Duration::from_secs(1);
-        let &(pos, _, emulated) = self.files.as_ref()?;
+        let files = self.files.as_ref()?;
         let controller = self
             .controller
             // someone may use the mouse of this device at the same time
-            .filter(|(_, at)| emulated && at.elapsed() < SAME_CROSSING);
+            .filter(|_| files.emulated && files.at.elapsed() < SAME_CROSSING)
+            .filter(|(_, at)| at.elapsed() < SAME_CROSSING);
         let recipient = match (controller, self.released) {
             // the button is also released here then, that is not a drop
             (Some((addr, _)), _) => Recipient::Controller(addr),
-            (None, Some(true)) => Recipient::ClientAt(pos),
+            (None, Some(true)) => Recipient::ClientAt(files.pos),
             _ => return None,
         };
         self.controller = None;
-        self.files.take().map(|(_, paths, _)| (recipient, paths))
+        self.files.take().map(|files| (recipient, files.paths))
     }
 }
 
@@ -175,6 +198,27 @@ mod tests {
         assert_eq!(t.handle(files_dragged(1, false)), None);
         assert_eq!(t.handle(CANCELLED), None);
         assert_eq!(t.returned_to(controller()), None);
+    }
+
+    #[test]
+    fn cancelled_drag_is_not_sent_when_the_pointer_returns_later() {
+        let mut t = DragTracker::default();
+        t.crossing();
+        assert_eq!(t.handle(files(1)), None);
+        assert_eq!(t.handle(CANCELLED), None);
+        t.files.as_mut().unwrap().at = Instant::now().checked_sub(2 * SAME_CROSSING).unwrap();
+        t.crossing();
+        assert_eq!(t.returned_to(controller()), None);
+    }
+
+    #[test]
+    fn escape_discards_the_files() {
+        let mut t = DragTracker::default();
+        t.crossing();
+        assert_eq!(t.handle(files(1)), None);
+        assert_eq!(t.handle(FileDrag::Escaped { id: 1 }), None);
+        assert_eq!(t.returned_to(controller()), None);
+        assert_eq!(t.handle(RELEASED), None);
     }
 
     #[test]

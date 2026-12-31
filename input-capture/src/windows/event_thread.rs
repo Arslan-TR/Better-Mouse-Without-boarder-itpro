@@ -488,7 +488,9 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
     /* escape cancels a drag, as it does everywhere else */
     let key: KBDLLHOOKSTRUCT = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
     if key.vkCode == VK_ESCAPE.0 as u32 && drop_window::is_carrying() {
-        cancel_drag();
+        if let Some(id) = DRAG.take() {
+            drop_window::escaped(id);
+        }
         return LRESULT(1);
     }
 
