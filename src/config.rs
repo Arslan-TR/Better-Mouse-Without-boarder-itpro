@@ -86,7 +86,7 @@ struct ConfigToml {
 struct ShareToml {
     /// turn everything off, also receiving files (takes effect after a restart)
     enabled: Option<bool>,
-    /// share the clipboard
+    /// share the clipboard, on by default on Windows only
     clipboard: Option<bool>,
     /// folder for received files
     download_dir: Option<PathBuf>,
@@ -547,7 +547,9 @@ impl Config {
         mwb_share::Settings {
             port,
             download_dir: share.download_dir.unwrap_or_else(default_download_dir),
-            clipboard: share.clipboard.unwrap_or(true),
+            // Only on Windows content marked private by password managers is
+            // recognized, everywhere else sharing has to be turned on.
+            clipboard: share.clipboard.unwrap_or(cfg!(windows)),
         }
     }
 

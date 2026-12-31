@@ -90,7 +90,9 @@ impl Share {
 }
 
 /// A device this one sends input to. Its port is configured, its fingerprint
-/// is only known if it is also connected to this device.
+/// is only known if it is also connected to this device. Otherwise any
+/// authorized device is accepted there. That gives it nothing new: being
+/// authorized already means full control over mouse and keyboard here.
 fn outgoing(
     (config, state): &(ClientConfig, ClientState),
     connected: &HashMap<String, SocketAddr>,

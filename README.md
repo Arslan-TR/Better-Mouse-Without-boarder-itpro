@@ -37,7 +37,8 @@ Not part of upstream Lan Mouse.
 - Copied **text and images** are sent to all connected devices right away.
 - Copied **files and folders** are sent when the pointer moves over to the other device. They are stored in
   `MouseWithoutBorders` on the desktop, existing files are never overwritten, and can be pasted there.
-- Content that password managers mark as private is not shared (Windows).
+- Content that password managers mark as private is not shared. This is only recognized on Windows, so on other
+  systems the clipboard is not shared unless `clipboard = true` is set.
 
 **Both devices have to authorize each other**: unlike for mouse and keyboard, it is not enough that the
 controlled device authorizes the controlling one. Both have to run this fork with the same port, which has to be
@@ -46,7 +47,7 @@ open for **TCP** (4242 by default) in addition to UDP. It can not run next to up
 ```toml
 [share]
 enabled = true      # false: turn everything off, also receiving files (needs a restart)
-clipboard = true    # share the clipboard
+clipboard = true    # share the clipboard, default: true on Windows, false elsewhere
 download_dir = 'D:\inbox'
 ```
 

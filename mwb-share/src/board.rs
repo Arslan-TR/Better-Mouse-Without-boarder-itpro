@@ -333,6 +333,7 @@ mod private {
 
 #[cfg(not(windows))]
 mod private {
+    /// Not implemented: callers must not share the clipboard by default here.
     pub fn is_private() -> Result<bool, super::ReadError> {
         Ok(false)
     }
