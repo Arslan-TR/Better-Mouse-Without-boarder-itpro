@@ -128,22 +128,24 @@ where
     });
     std::fs::create_dir_all(download_dir)?;
 
-    let mut created: Vec<PathBuf> = Vec::new();
-    let result = write_all_files(stream, from, download_dir, &manifest, &rels, total, events, &mut created).await;
-    match result {
-        Ok(()) => {
-            let _ = events.send(ShareEvent::FilesReceived {
-                from: from.into(),
-                paths: created,
-            });
-            Ok(())
-        }
-        Err(e) => {
-            // all or nothing: remove everything this transfer created
-            for p in created.iter().rev() {
-                let _ = std::fs::remove_file(p);
-            }
-            Err(e)
+    // All or nothing: the guard removes everything this transfer created
+    // unless it completes, also when the task is cancelled mid-transfer.
+    let mut created = Cleanup(Vec::new());
+    write_all_files(stream, from, download_dir, &manifest, &rels, total, events, &mut created.0).await?;
+    let paths = std::mem::take(&mut created.0);
+    let _ = events.send(ShareEvent::FilesReceived {
+        from: from.into(),
+        paths,
+    });
+    Ok(())
+}
+
+struct Cleanup(Vec<PathBuf>);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        for p in self.0.iter().rev() {
+            let _ = std::fs::remove_file(p);
         }
     }
 }

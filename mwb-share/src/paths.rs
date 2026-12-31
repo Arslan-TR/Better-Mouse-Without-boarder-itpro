@@ -9,7 +9,8 @@ pub const MAX_DEPTH: usize = 16;
 
 const RESERVED: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "COM\u{b9}",
+    "COM\u{b2}", "COM\u{b3}", "LPT\u{b9}", "LPT\u{b2}", "LPT\u{b3}", "CONIN$", "CONOUT$",
 ];
 
 fn component_ok(part: &str) -> bool {
@@ -25,7 +26,12 @@ fn component_ok(part: &str) -> bool {
     {
         return false;
     }
-    let stem = part.split('.').next().unwrap_or(part).to_ascii_uppercase();
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or(part)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
     !RESERVED.contains(&stem.as_str())
 }
 
@@ -117,7 +123,7 @@ mod tests {
 
     #[test]
     fn rejects_windows_traps() {
-        for bad in ["NUL", "nul.txt", "COM1", "a/LPT1.log", "trail.", "trail ", "a:stream", "q?.txt", "x\u{0}y", "x\ny"] {
+        for bad in ["NUL", "nul.txt", "COM1", "a/LPT1.log", "trail.", "trail ", "NUL .txt", "COM\u{b9}", "lpt\u{b2}.log", "CONIN$", "conout$.x", "a:stream", "q?.txt", "x\u{0}y", "x\ny"] {
             assert!(sanitize_relative(bad).is_none(), "{bad:?} must be rejected");
         }
     }

@@ -21,32 +21,47 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct Sender {
     connector: TlsConnector,
+    authorize: Authorize,
 }
 
 impl Sender {
     pub fn new(identity: &Identity, authorize: Authorize) -> Result<Self, rustls::Error> {
         Ok(Self {
-            connector: TlsConnector::from(tls::client_config(identity, authorize)?),
+            connector: TlsConnector::from(tls::client_config(identity, authorize.clone())?),
+            authorize,
         })
     }
 
-    async fn connect(&self, addr: SocketAddr) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    /// Connect and verify that the peer is exactly `peer_fp` (and still authorized).
+    async fn connect(
+        &self,
+        addr: SocketAddr,
+        peer_fp: &str,
+    ) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
         let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
         tcp.set_nodelay(true).ok();
         let name = ServerName::try_from(tls::SERVER_NAME).expect("static name");
-        self.connector.connect(name, tcp).await
+        let stream = self.connector.connect(name, tcp).await?;
+        let got = tls::peer_fingerprint(stream.get_ref().1.peer_certificates())
+            .ok_or_else(|| io::Error::other("peer sent no certificate"))?;
+        if got != peer_fp || !(self.authorize)(&got) {
+            return Err(io::Error::other(format!(
+                "connected peer {got} is not the expected {peer_fp}"
+            )));
+        }
+        Ok(stream)
     }
 
-    pub async fn send_text(&self, addr: SocketAddr, text: &str) -> io::Result<()> {
-        let mut s = self.connect(addr).await?;
+    pub async fn send_text(&self, addr: SocketAddr, peer_fp: &str, text: &str) -> io::Result<()> {
+        let mut s = self.connect(addr, peer_fp).await?;
         write_text(&mut s, text).await?;
         finish(&mut s).await
     }
 
-    pub async fn send_image(&self, addr: SocketAddr, width: u32, height: u32, rgba: &[u8]) -> io::Result<()> {
-        let mut s = self.connect(addr).await?;
+    pub async fn send_image(&self, addr: SocketAddr, peer_fp: &str, width: u32, height: u32, rgba: &[u8]) -> io::Result<()> {
+        let mut s = self.connect(addr, peer_fp).await?;
         write_image(&mut s, width, height, rgba).await?;
         finish(&mut s).await
     }
@@ -55,13 +70,14 @@ impl Sender {
     pub async fn send_files(
         &self,
         addr: SocketAddr,
+        peer_fp: &str,
         paths: Vec<PathBuf>,
         progress: impl FnMut(u64, u64) + Send,
     ) -> io::Result<()> {
         let list = tokio::task::spawn_blocking(move || collect(&paths))
             .await
             .map_err(io::Error::other)??;
-        let mut s = self.connect(addr).await?;
+        let mut s = self.connect(addr, peer_fp).await?;
         write_files(&mut s, &list, progress).await?;
         finish(&mut s).await
     }
@@ -190,3 +206,14 @@ pub async fn write_files<W: AsyncWrite + Unpin>(
 
 #[allow(dead_code)]
 fn _assert_send(_: Arc<()>) {}
+
+#[cfg(test)]
+impl Sender {
+    pub(crate) async fn connect_for_test(
+        &self,
+        addr: SocketAddr,
+        peer_fp: &str,
+    ) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        self.connect(addr, peer_fp).await
+    }
+}

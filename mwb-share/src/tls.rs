@@ -173,10 +173,14 @@ pub fn server_config(identity: &Identity, authorize: Authorize) -> Result<Arc<Se
         authorize: AuthorizeDebug(authorize),
         provider: provider.clone(),
     });
-    let config = ServerConfig::builder_with_provider(provider)
+    let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
         .with_single_cert(identity.certs.clone(), identity.key())?;
+    // Every connection must pass the fingerprint check again: no session
+    // resumption, otherwise a revoked peer could resume with an old ticket.
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
 }
 
@@ -186,11 +190,13 @@ pub fn client_config(identity: &Identity, authorize: Authorize) -> Result<Arc<Cl
         authorize: AuthorizeDebug(authorize),
         provider: provider.clone(),
     });
-    let config = ClientConfig::builder_with_provider(provider)
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(identity.certs.clone(), identity.key())?;
+    // Always verify the server certificate, never resume a cached session.
+    config.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(config))
 }
 

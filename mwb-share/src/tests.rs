@@ -47,7 +47,7 @@ async fn text_roundtrip_between_authorized_peers() {
     let dir = tempfile::tempdir().unwrap();
     let (_srv, addr, mut rx) = start(&b, &[&a], dir.path().into()).await;
     let sender = Sender::new(&a, allow(&[&b])).unwrap();
-    sender.send_text(addr, "merhaba dünya ğüşiöç 🙂").await.unwrap();
+    sender.send_text(addr, &b.fingerprint(), "merhaba dünya ğüşiöç 🙂").await.unwrap();
     match next(&mut rx).await {
         ShareEvent::Text { from, text } => {
             assert_eq!(text, "merhaba dünya ğüşiöç 🙂");
@@ -64,7 +64,7 @@ async fn image_roundtrip() {
     let (_srv, addr, mut rx) = start(&b, &[&a], dir.path().into()).await;
     let sender = Sender::new(&a, allow(&[&b])).unwrap();
     let rgba: Vec<u8> = (0..(4 * 3 * 4)).map(|i| i as u8).collect();
-    sender.send_image(addr, 4, 3, &rgba).await.unwrap();
+    sender.send_image(addr, &b.fingerprint(), 4, 3, &rgba).await.unwrap();
     match next(&mut rx).await {
         ShareEvent::Image { width, height, rgba: got, .. } => {
             assert_eq!((width, height), (4, 3));
@@ -80,7 +80,7 @@ async fn unauthorized_sender_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let (_srv, addr, mut rx) = start(&b, &[&a], dir.path().into()).await;
     let sender = Sender::new(&intruder, allow(&[&b])).unwrap();
-    let _ = sender.send_text(addr, "evil").await; // may fail at handshake or at first read
+    let _ = sender.send_text(addr, &b.fingerprint(), "evil").await; // may fail at handshake or at first read
     assert!(
         timeout(Duration::from_millis(500), rx.recv()).await.is_err(),
         "no event may be delivered for an unauthorized peer"
@@ -94,7 +94,7 @@ async fn sender_refuses_unknown_server() {
     let (_srv, addr, _rx) = start(&b, &[&a], dir.path().into()).await;
     // sender only trusts `other`, not the real server `b`
     let sender = Sender::new(&a, allow(&[&other])).unwrap();
-    assert!(sender.send_text(addr, "secret").await.is_err());
+    assert!(sender.send_text(addr, &b.fingerprint(), "secret").await.is_err());
 }
 
 #[tokio::test]
@@ -111,7 +111,7 @@ async fn files_roundtrip_with_folders_and_no_overwrite() {
     let sender = Sender::new(&a, allow(&[&b])).unwrap();
     let paths = vec![src.path().join("a.txt"), src.path().join("folder")];
     for round in 0..2 {
-        sender.send_files(addr, paths.clone(), |_, _| {}).await.unwrap();
+        sender.send_files(addr, &b.fingerprint(), paths.clone(), |_, _| {}).await.unwrap();
         loop {
             if let ShareEvent::FilesReceived { paths, .. } = next(&mut rx).await {
                 assert_eq!(paths.len(), 3, "round {round}");
@@ -226,4 +226,58 @@ async fn write_helpers_match_reader() {
     let out = [Outgoing { disk: f.path().into(), name: "x".into(), size: 5 }];
     let mut sink = Vec::new();
     assert!(write_files(&mut sink, &out, |_, _| {}).await.is_err());
+}
+
+#[tokio::test]
+async fn revoked_peer_cannot_reconnect_with_same_sender() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (a, b) = (identity(), identity());
+    let dir = tempfile::tempdir().unwrap();
+    let allowed = Arc::new(AtomicBool::new(true));
+    let a_fp = a.fingerprint();
+    let flag = allowed.clone();
+    let authorize: Authorize = Arc::new(move |fp: &str| flag.load(Ordering::SeqCst) && fp == a_fp);
+    let (tx, mut rx) = unbounded_channel();
+    let srv = ShareServer::bind("127.0.0.1:0".parse().unwrap(), &b, authorize, dir.path().into(), tx)
+        .await
+        .unwrap();
+    let sender = Sender::new(&a, allow(&[&b])).unwrap();
+    sender.send_text(srv.local_addr, &b.fingerprint(), "first").await.unwrap();
+    assert!(matches!(next(&mut rx).await, ShareEvent::Text { .. }));
+    allowed.store(false, Ordering::SeqCst); // revoke
+    let _ = sender.send_text(srv.local_addr, &b.fingerprint(), "second").await;
+    assert!(timeout(Duration::from_millis(500), rx.recv()).await.is_err(), "revoked peer got through");
+}
+
+#[tokio::test]
+async fn wrong_expected_fingerprint_is_refused() {
+    let (a, b, c) = (identity(), identity(), identity());
+    let dir = tempfile::tempdir().unwrap();
+    let (_srv, addr, mut rx) = start(&b, &[&a], dir.path().into()).await;
+    // both b and c are trusted by the sender, but we dial b while expecting c
+    let sender = Sender::new(&a, allow(&[&b, &c])).unwrap();
+    assert!(sender.send_text(addr, &c.fingerprint(), "x").await.is_err());
+    // the server may report the aborted connection, but never a delivered message
+    while let Ok(Some(event)) = timeout(Duration::from_millis(300), rx.recv()).await {
+        assert!(matches!(event, ShareEvent::Failed { .. }), "unexpected {event:?}");
+    }
+}
+
+#[tokio::test]
+async fn stop_aborts_running_transfers_and_removes_partial_files() {
+    let (a, b) = (identity(), identity());
+    let dst = tempfile::tempdir().unwrap();
+    let (srv, addr, _rx) = start(&b, &[&a], dst.path().into()).await;
+    let sender = Sender::new(&a, allow(&[&b])).unwrap();
+    // connect and announce a big file but never send its body
+    let mut s = sender.connect_for_test(addr, &b.fingerprint()).await.unwrap();
+    write_header(&mut s, KIND_FILES).await.unwrap();
+    write_manifest(&mut s, &[FileEntry { name: "big.bin".into(), size: 1 << 30 }]).await.unwrap();
+    s.write_all(&vec![1u8; 1000]).await.unwrap();
+    s.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(std::fs::read_dir(dst.path()).unwrap().count(), 1, "partial file exists while running");
+    srv.stop();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(std::fs::read_dir(dst.path()).unwrap().count(), 0, "partial file must be removed");
 }
