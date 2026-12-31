@@ -546,6 +546,7 @@ impl Service {
                     self.update_incoming(addr, pos, fingerprint);
                 }
             }
+            EmulationEvent::AmbiguousDrag => self.drag.discard(),
             EmulationEvent::PointerReturned { addr } => {
                 if let Some((recipient, paths)) = self.drag.returned_to(addr) {
                     self.drop_files(recipient, paths);

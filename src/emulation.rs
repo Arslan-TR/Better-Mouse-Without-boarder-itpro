@@ -48,6 +48,8 @@ pub(crate) enum EmulationEvent {
     PointerReturned {
         addr: SocketAddr,
     },
+    /// as above, but several devices held it down
+    AmbiguousDrag,
     Disconnected {
         addr: SocketAddr,
     },
@@ -292,9 +294,14 @@ impl ListenTask {
                     // notify the other end that we hit a barrier (should release capture)
                     EmulationRequest::Release(addr) => {
                         // it has to be clear whose drag it is
-                        let dragging = peers.values().filter(|p| p.dragging).count() == 1;
+                        let ambiguous = peers.values().filter(|p| p.dragging).count() > 1;
+                        if ambiguous {
+                            // stays ambiguous for the others that leave now
+                            peers.values_mut().for_each(|p| p.dragging = false);
+                            self.event_tx.send(EmulationEvent::AmbiguousDrag).expect("channel closed");
+                        }
                         if let Some(peer) = peers.get_mut(&addr) {
-                            let dragging = std::mem::take(&mut peer.dragging) && dragging;
+                            let dragging = std::mem::take(&mut peer.dragging);
                             // its key-up events are no longer accepted
                             let entered = std::mem::take(&mut peer.entered);
                             self.listener.reply(addr, peer.rejection()).await;
