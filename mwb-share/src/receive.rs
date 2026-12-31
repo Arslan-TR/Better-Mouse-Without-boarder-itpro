@@ -1,5 +1,7 @@
 //! Receiving side: reads one message from an authenticated stream.
 
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -9,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::timeout;
 
-use crate::paths::{create_unique, sanitize_relative};
+use crate::paths::{create_unique, create_unique_dir, remove_empty_tree, sanitize_relative};
 use crate::wire::*;
 
 /// A peer that sends nothing for this long is dropped.
@@ -21,7 +23,8 @@ pub enum ShareEvent {
     Image { from: String, width: u32, height: u32, rgba: Vec<u8> },
     FilesStarted { from: String, count: u32, total_bytes: u64 },
     Progress { from: String, done: u64, total: u64 },
-    FilesReceived { from: String, paths: Vec<PathBuf> },
+    /// `roots` are the top level files and folders, `paths` every file.
+    FilesReceived { from: String, roots: Vec<PathBuf>, paths: Vec<PathBuf> },
     Failed { from: String, error: String },
 }
 
@@ -130,22 +133,64 @@ where
 
     // All or nothing: the guard removes everything this transfer created
     // unless it completes, also when the task is cancelled mid-transfer.
-    let mut created = Cleanup(Vec::new());
-    write_all_files(stream, from, download_dir, &manifest, &rels, total, events, &mut created.0).await?;
-    let paths = std::mem::take(&mut created.0);
+    let mut created = Created::default();
+    write_all_files(stream, from, download_dir, &manifest, &rels, total, events, &mut created).await?;
+    let paths = std::mem::take(&mut created.files);
+    let roots = std::mem::take(&mut created.roots);
+    created.folders.clear();
     let _ = events.send(ShareEvent::FilesReceived {
         from: from.into(),
+        roots,
         paths,
     });
     Ok(())
 }
 
-struct Cleanup(Vec<PathBuf>);
+/// Everything one transfer put on the disk. Dropping it deletes what is listed.
+#[derive(Default)]
+struct Created {
+    files: Vec<PathBuf>,
+    /// top level folder name sent by the peer => folder created for it
+    folders: HashMap<OsString, PathBuf>,
+    roots: Vec<PathBuf>,
+}
 
-impl Drop for Cleanup {
+impl Created {
+    /// Every transfer gets its own top level folders, it never merges
+    /// into (or later cleans up) a folder that was there before.
+    fn open(&mut self, download_dir: &Path, rel: &Path) -> io::Result<std::fs::File> {
+        let mut rest = rel.components();
+        let first = rest.next().ok_or_else(|| invalid("empty name"))?;
+        let rest = rest.as_path();
+        let (path, file) = if rest.as_os_str().is_empty() {
+            let created = create_unique(download_dir, rel)?;
+            self.roots.push(created.0.clone());
+            created
+        } else {
+            let first = first.as_os_str();
+            let folder = match self.folders.get(first) {
+                Some(folder) => folder.clone(),
+                None => {
+                    let folder = create_unique_dir(download_dir, first)?;
+                    self.folders.insert(first.to_owned(), folder.clone());
+                    self.roots.push(folder.clone());
+                    folder
+                }
+            };
+            create_unique(&folder, rest)?
+        };
+        self.files.push(path);
+        Ok(file)
+    }
+}
+
+impl Drop for Created {
     fn drop(&mut self) {
-        for p in self.0.iter().rev() {
-            let _ = std::fs::remove_file(p);
+        for file in &self.files {
+            let _ = std::fs::remove_file(file);
+        }
+        for folder in self.folders.values() {
+            remove_empty_tree(folder);
         }
     }
 }
@@ -159,7 +204,7 @@ async fn write_all_files<S>(
     rels: &[PathBuf],
     total: u64,
     events: &UnboundedSender<ShareEvent>,
-    created: &mut Vec<PathBuf>,
+    created: &mut Created,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -168,9 +213,7 @@ where
     let mut last = Instant::now();
     let mut buf = vec![0u8; CHUNK];
     for (entry, rel) in manifest.iter().zip(rels) {
-        let (path, file) = create_unique(download_dir, rel)?;
-        created.push(path);
-        let mut file = tokio::fs::File::from_std(file);
+        let mut file = tokio::fs::File::from_std(created.open(download_dir, rel)?);
         let mut hasher = Sha256::new();
         let mut remaining = entry.size;
         while remaining > 0 {

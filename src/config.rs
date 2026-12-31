@@ -60,6 +60,15 @@ pub(crate) fn default_path() -> Result<PathBuf, VarError> {
     Ok(PathBuf::from(default_path))
 }
 
+/// `MouseWithoutBorders` on the desktop of the user
+fn default_download_dir() -> PathBuf {
+    let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    home.map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
+        .join("Desktop")
+        .join("MouseWithoutBorders")
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 struct ConfigToml {
     capture_backend: Option<CaptureBackend>,
@@ -69,6 +78,18 @@ struct ConfigToml {
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
+    share: Option<ShareToml>,
+}
+
+/// clipboard and file sharing
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+struct ShareToml {
+    /// turn everything off, also receiving files (takes effect after a restart)
+    enabled: Option<bool>,
+    /// share the clipboard
+    clipboard: Option<bool>,
+    /// folder for received files
+    download_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -509,6 +530,27 @@ impl Config {
             .unwrap_or(DEFAULT_PORT)
     }
 
+    fn share(&self) -> ShareToml {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.share.clone())
+            .unwrap_or_default()
+    }
+
+    /// whether clipboard and file sharing should run at all
+    pub(crate) fn share_enabled(&self) -> bool {
+        self.share().enabled.unwrap_or(true)
+    }
+
+    pub(crate) fn share_settings(&self, port: u16) -> mwb_share::Settings {
+        let share = self.share();
+        mwb_share::Settings {
+            port,
+            download_dir: share.download_dir.unwrap_or_else(default_download_dir),
+            clipboard: share.clipboard.unwrap_or(true),
+        }
+    }
+
     pub fn wait_for_window(&self) -> bool {
         self.args.wait_for_window
     }
@@ -627,6 +669,23 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The config is written back whenever a client changes,
+    /// settings it does not know would be lost.
+    #[test]
+    fn share_settings_survive_writing_the_config() {
+        let config: ConfigToml = toml::from_str(
+            "port = 4242\n[[clients]]\nposition = \"left\"\n[authorized_fingerprints]\n\"aa\" = \"pc\"\n\
+             [share]\nclipboard = false\ndownload_dir = 'C:\\inbox'\n",
+        )
+        .unwrap();
+        let share = config.share.clone().unwrap();
+        assert_eq!(share.enabled, None);
+        assert_eq!(share.clipboard, Some(false));
+        assert_eq!(share.download_dir, Some(PathBuf::from("C:\\inbox")));
+        let written = toml_edit::ser::to_string_pretty(&config).unwrap();
+        assert_eq!(toml::from_str::<ConfigToml>(&written).unwrap(), config);
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

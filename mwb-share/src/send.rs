@@ -3,7 +3,6 @@
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
@@ -32,11 +31,12 @@ impl Sender {
         })
     }
 
-    /// Connect and verify that the peer is exactly `peer_fp` (and still authorized).
+    /// Connect and verify the peer: it must be authorized, and exactly
+    /// `peer_fp` if the caller knows who is supposed to be at `addr`.
     async fn connect(
         &self,
         addr: SocketAddr,
-        peer_fp: &str,
+        peer_fp: Option<&str>,
     ) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
         let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
@@ -46,21 +46,19 @@ impl Sender {
         let stream = self.connector.connect(name, tcp).await?;
         let got = tls::peer_fingerprint(stream.get_ref().1.peer_certificates())
             .ok_or_else(|| io::Error::other("peer sent no certificate"))?;
-        if got != peer_fp || !(self.authorize)(&got) {
-            return Err(io::Error::other(format!(
-                "connected peer {got} is not the expected {peer_fp}"
-            )));
+        if !(self.authorize)(&got) || peer_fp.is_some_and(|expected| expected != got) {
+            return Err(io::Error::other(format!("unexpected peer {got}")));
         }
         Ok(stream)
     }
 
-    pub async fn send_text(&self, addr: SocketAddr, peer_fp: &str, text: &str) -> io::Result<()> {
+    pub async fn send_text(&self, addr: SocketAddr, peer_fp: Option<&str>, text: &str) -> io::Result<()> {
         let mut s = self.connect(addr, peer_fp).await?;
         write_text(&mut s, text).await?;
         finish(&mut s).await
     }
 
-    pub async fn send_image(&self, addr: SocketAddr, peer_fp: &str, width: u32, height: u32, rgba: &[u8]) -> io::Result<()> {
+    pub async fn send_image(&self, addr: SocketAddr, peer_fp: Option<&str>, width: u32, height: u32, rgba: &[u8]) -> io::Result<()> {
         let mut s = self.connect(addr, peer_fp).await?;
         write_image(&mut s, width, height, rgba).await?;
         finish(&mut s).await
@@ -70,7 +68,7 @@ impl Sender {
     pub async fn send_files(
         &self,
         addr: SocketAddr,
-        peer_fp: &str,
+        peer_fp: Option<&str>,
         paths: Vec<PathBuf>,
         progress: impl FnMut(u64, u64) + Send,
     ) -> io::Result<()> {
@@ -204,15 +202,12 @@ pub async fn write_files<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-#[allow(dead_code)]
-fn _assert_send(_: Arc<()>) {}
-
 #[cfg(test)]
 impl Sender {
     pub(crate) async fn connect_for_test(
         &self,
         addr: SocketAddr,
-        peer_fp: &str,
+        peer_fp: Option<&str>,
     ) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
         self.connect(addr, peer_fp).await
     }

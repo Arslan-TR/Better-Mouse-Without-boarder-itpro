@@ -11,6 +11,15 @@ port = 4242
 [authorized_fingerprints]
 "bc:05:ab:7a:a4:de:88:8c:2f:92:ac:bc:b8:49:b8:24:0d:44:b3:e6:a4:ef:d7:0b:6c:69:6d:77:53:0b:14:80" = "iridium"
 
+# clipboard and file sharing with authorized devices
+[share]
+# set to false to turn everything off, also receiving files (needs a restart)
+enabled = true
+# share copied text, images and files
+clipboard = true
+# folder for received files, by default `MouseWithoutBorders` on the desktop
+# download_dir = 'D:\inbox'
+
 # define a client on the right side with host name "iridium"
 [[clients]]
 # position (left | right | top | bottom)

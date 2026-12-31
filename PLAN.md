@@ -1,6 +1,6 @@
 # MouseWithoutBorders-rs — plan
 
-Fork of feschber/lan-mouse (GPL-3.0-or-later), branch `gelismis`. Remote `upstream` = feschber/lan-mouse.
+Fork of feschber/lan-mouse (GPL-3.0-or-later), branch `main`. Remote `upstream` = feschber/lan-mouse.
 Baseline verified: `cargo build --release --no-default-features` builds on Windows (3 min, no GTK needed).
 
 ## Goals
@@ -11,10 +11,10 @@ Baseline verified: `cargo build --release --no-default-features` builds on Windo
    settings, tray UI without GTK on Windows.
 
 ## Phases
-- P1 clipboard text+image: `ClipboardEvent` in input-event, new proto event types + fragmenting
-  (mouskip: 1200 B fragments, 256 MiB cap), monitor in input-capture, writer in input-emulation, echo suppression.
-- P2 file transfer: separate TLS stream authenticated by the DTLS peer (one-use cert + token), SHA-256 checked,
-  streamed to `download_dir`, progress events, path sanitising (no `..`, no absolute paths, name collisions).
+- P1 clipboard text + image: done (`mwb-share/src/board.rs`, `engine.rs`). Input events stay on DTLS/UDP,
+  everything else uses a separate TCP connection with mutual TLS pinned to the authorized fingerprints.
+- P2 file transfer: done. Copied files are sent when the pointer moves over to the other computer.
+  Not yet: cancelling a running transfer when its sender is revoked, progress for the user (P4).
 - P3 drag-and-drop (new, not in mouskip): while the pointer is on the remote screen and a drag with files is
   active on the sender, create a transparent drop-target/drag-source window (Windows OLE `IDropTarget` /
   `DoDragDrop`) so a drag started on PC A can be dropped on PC B.

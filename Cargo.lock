@@ -2246,6 +2246,7 @@ dependencies = [
  "libc",
  "local-channel",
  "log",
+ "mwb-share",
  "notify",
  "rcgen",
  "rustls",

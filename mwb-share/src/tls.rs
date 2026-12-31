@@ -39,6 +39,8 @@ impl Identity {
     /// (the format lan-mouse stores in `lan-mouse.pem`).
     pub fn from_pem(pem: &str) -> Result<Self, Error> {
         use rustls::pki_types::pem::PemObject;
+        // the dtls crate tags the PKCS#8 key `PRIVATE_KEY` (with an underscore)
+        let pem = pem.replace("PRIVATE_KEY-----", "PRIVATE KEY-----");
         let certs = CertificateDer::pem_slice_iter(pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| Error::General(format!("bad certificate pem: {e}")))?;

@@ -1,5 +1,6 @@
 //! Path safety for incoming files. Everything a peer sends is untrusted.
 
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -86,6 +87,41 @@ pub fn create_unique(dir: &Path, rel: &Path) -> io::Result<(PathBuf, File)> {
         io::ErrorKind::AlreadyExists,
         "no free file name",
     ))
+}
+
+/// Create a new folder in `dir`: `name`, `name (1)`, `name (2)`, ...
+/// Never returns a folder that already existed.
+pub fn create_unique_dir(dir: &Path, name: &OsStr) -> io::Result<PathBuf> {
+    let name = name.to_string_lossy();
+    for n in 0..10_000u32 {
+        let candidate = if n == 0 {
+            dir.join(&*name)
+        } else {
+            dir.join(format!("{name} ({n})"))
+        };
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free folder name",
+    ))
+}
+
+/// Remove `dir` and its subfolders as far as they are empty. Files are kept.
+pub fn remove_empty_tree(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            // `file_type` does not follow links
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                remove_empty_tree(&entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
 }
 
 #[cfg(test)]

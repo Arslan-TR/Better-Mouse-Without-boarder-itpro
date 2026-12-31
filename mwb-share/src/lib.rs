@@ -5,6 +5,8 @@
 //! mutual TLS that is pinned to the same certificate fingerprints lan-mouse
 //! already authorizes. One connection carries one message.
 
+pub mod board;
+pub mod engine;
 pub mod paths;
 pub mod receive;
 pub mod send;
@@ -12,6 +14,7 @@ pub mod server;
 pub mod tls;
 pub mod wire;
 
+pub use engine::{Engine, Peer, Settings};
 pub use receive::ShareEvent;
 pub use send::Sender;
 pub use server::ShareServer;

@@ -7,6 +7,7 @@ use crate::{
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
     listen::{LanMouseListener, ListenerCreationError},
+    share::Share,
 };
 use futures::StreamExt;
 use lan_mouse_ipc::{
@@ -75,6 +76,8 @@ pub struct Service {
     /// a token instead of `Notify` so the signal is not lost if it arrives early
     notify_window_id: Option<CancellationToken>,
     hooks: HookCommands,
+    /// clipboard and file sharing
+    share: Share,
 }
 
 #[derive(Debug)]
@@ -174,6 +177,8 @@ impl Service {
             notify_window_id.clone(),
         );
 
+        let share = Share::start(&config, &cert, authorized_keys.clone());
+
         // create dns resolver
         let resolver = DnsResolver::new()?;
 
@@ -199,6 +204,7 @@ impl Service {
             emulation_window_id,
             notify_window_id,
             hooks: HookCommands::default(),
+            share,
         };
         Ok(service)
     }
@@ -222,6 +228,9 @@ impl Service {
         let close_requested = listen_for_sigterm()?;
 
         loop {
+            // any of the events below may have changed who is reachable
+            self.share
+                .update_peers(self.client_manager.clients().iter(), self.port);
             tokio::select! {
                 request = self.frontend_listener.next() => self.handle_frontend_request(request),
                 _ = self.frontend_event_pending.notified() => self.handle_frontend_pending().await,
@@ -370,6 +379,7 @@ impl Service {
             .write()
             .unwrap()
             .clone_from(&authorized_keys);
+        self.share.update_settings(&self.config, self.port);
         self.sync_frontend();
     }
 
@@ -402,6 +412,7 @@ impl Service {
                 }
             }
             EmulationEvent::Disconnected { addr } => {
+                self.share.disconnected(addr);
                 if let Some(addr) = self.remove_incoming(addr) {
                     self.notify_frontend(FrontendEvent::IncomingDisconnected(addr));
                 }
@@ -410,6 +421,7 @@ impl Service {
                 Ok(port) => {
                     let changed = self.port != port;
                     self.port = port;
+                    self.share.update_settings(&self.config, port);
                     self.notify_frontend(FrontendEvent::PortChanged(port, None));
                     // keep a port set in the window across restarts
                     if changed {
@@ -430,6 +442,7 @@ impl Service {
             }
             EmulationEvent::ReleaseNotify => self.capture.release(),
             EmulationEvent::Connected { addr, fingerprint } => {
+                self.share.connected(addr, fingerprint.clone());
                 self.notify_frontend(FrontendEvent::DeviceConnected { addr, fingerprint });
             }
             EmulationEvent::PeerHello { addr, commit } => {
@@ -453,6 +466,11 @@ impl Service {
                 // => notify it that its capture should be released
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
                     self.emulation.send_leave_event(incoming.addr);
+                    self.share
+                        .crossed_to_incoming(incoming.addr, &incoming.fingerprint, self.port);
+                }
+                if let Some(client) = self.client_manager.get_state(handle) {
+                    self.share.crossed_to_client(&client);
                 }
                 // the startup lookup may have failed (e.g. network / mDNS
                 // not ready yet) => retry instead of staying unreachable
