@@ -7,7 +7,7 @@ use crate::{
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
     listen::{LanMouseListener, ListenerCreationError},
-    share::Share,
+    share::{Share, ShareEvent},
 };
 use futures::StreamExt;
 use lan_mouse_ipc::{
@@ -19,8 +19,9 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     sync::{Arc, Mutex, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::{process::Command, signal, sync::Notify};
@@ -78,6 +79,9 @@ pub struct Service {
     hooks: HookCommands,
     /// clipboard and file sharing
     share: Share,
+    /// unknown devices that were reported recently
+    recent_attempts: HashMap<String, Instant>,
+    shutdown: Notify,
 }
 
 #[derive(Debug)]
@@ -205,6 +209,8 @@ impl Service {
             notify_window_id,
             hooks: HookCommands::default(),
             share,
+            recent_attempts: Default::default(),
+            shutdown: Default::default(),
         };
         Ok(service)
     }
@@ -237,6 +243,11 @@ impl Service {
                 event = self.emulation.event() => self.handle_emulation_event(event),
                 event = self.capture.event() => self.handle_capture_event(event),
                 event = self.resolver.event() => self.handle_resolver_event(event),
+                event = self.share.event() => self.handle_share_event(event),
+                _ = self.shutdown.notified() => {
+                    log::info!("asked to exit by the frontend");
+                    break;
+                }
                 _ = self.config.changed() => self.handle_config_change(),
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
                 _ = close_requested.cancelled() => {
@@ -280,6 +291,18 @@ impl Service {
                 self.add_client();
                 self.save_config();
             }
+            FrontendRequest::Add {
+                hostname,
+                ips,
+                port,
+                pos,
+            } => self.add_configured_client(hostname, ips, port, pos),
+            FrontendRequest::ShareClipboard(clipboard) => {
+                self.config.set_share_clipboard(clipboard);
+                self.share_settings_changed();
+            }
+            FrontendRequest::SetDownloadDir(dir) => self.set_download_dir(dir),
+            FrontendRequest::Shutdown => self.shutdown.notify_one(),
             FrontendRequest::Delete(handle) => {
                 self.remove_client(handle);
                 self.save_config();
@@ -323,6 +346,83 @@ impl Service {
                 self.update_window_identifier(handle);
             }
         }
+    }
+
+    fn handle_share_event(&mut self, event: ShareEvent) {
+        match event {
+            ShareEvent::Unauthorized(fingerprint) => {
+                // several addresses are tried at once, and every copied text is an attempt
+                self.recent_attempts
+                    .retain(|_, at| at.elapsed() < Duration::from_secs(2));
+                if self
+                    .recent_attempts
+                    .insert(fingerprint.clone(), Instant::now())
+                    .is_none()
+                {
+                    self.notify_frontend(FrontendEvent::ConnectionAttempt { fingerprint });
+                }
+            }
+            ShareEvent::Update(mwb_share::Update::Listening(listening)) => {
+                self.share.set_listening(listening);
+                self.notify_share_status();
+            }
+            ShareEvent::Update(mwb_share::Update::Transfer(transfer)) => {
+                let event =
+                    crate::share::to_frontend(transfer, &self.authorized_keys.read().expect("lock"));
+                self.notify_frontend(event);
+            }
+        }
+    }
+
+    fn notify_share_status(&mut self) {
+        let status = self.share.status(&self.config);
+        self.notify_frontend(FrontendEvent::ShareStatus(status));
+    }
+
+    fn share_settings_changed(&mut self) {
+        self.share.update_settings(&self.config, self.port);
+        self.save_config();
+        self.notify_share_status();
+    }
+
+    fn set_download_dir(&mut self, dir: PathBuf) {
+        let usable = if dir.is_absolute() {
+            std::fs::create_dir_all(&dir)
+        } else {
+            Err(io::Error::other("not an absolute path"))
+        };
+        match usable {
+            Ok(()) => {
+                self.config.set_download_dir(dir);
+                self.share_settings_changed();
+            }
+            Err(e) => {
+                self.notify_frontend(FrontendEvent::Error(format!("{}: {e}", dir.display())));
+                self.notify_share_status();
+            }
+        }
+    }
+
+    fn add_configured_client(
+        &mut self,
+        hostname: Option<String>,
+        ips: Vec<IpAddr>,
+        port: u16,
+        pos: Position,
+    ) {
+        let handle = self.client_manager.add_with_config(ConfigClient {
+            ips: ips.into_iter().collect(),
+            hostname,
+            port,
+            pos,
+            active: false,
+            enter_hook: None,
+            leave_hook: None,
+        });
+        let (c, s) = self.client_manager.get_state(handle).expect("just added");
+        self.notify_frontend(FrontendEvent::Created(handle, c, s));
+        self.activate_client(handle);
+        self.save_config();
     }
 
     fn update_window_identifier(&self, handle: Option<lan_mouse_ipc::WindowIdentifier>) {
@@ -534,6 +634,10 @@ impl Service {
         ));
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+        self.notify_share_status();
+        for event in self.share.connected_devices().collect::<Vec<_>>() {
+            self.notify_frontend(event);
+        }
     }
 
     const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;

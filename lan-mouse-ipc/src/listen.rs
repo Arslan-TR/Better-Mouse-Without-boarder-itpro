@@ -27,6 +27,8 @@ use crate::{FrontendEvent, FrontendRequest, IpcError, IpcListenerCreationError};
 
 type ConnectionId = u64;
 
+type RequestResult = Result<FrontendRequest, IpcError>;
+
 pub struct AsyncFrontendListener {
     #[cfg(windows)]
     listener: TcpListener,
@@ -35,7 +37,7 @@ pub struct AsyncFrontendListener {
     #[cfg(unix)]
     socket_path: PathBuf,
     /// lines received per connection, `None` once it is closed or failed
-    line_streams: SelectAll<BoxStream<'static, (ConnectionId, Option<String>)>>,
+    line_streams: SelectAll<BoxStream<'static, (ConnectionId, Option<RequestResult>)>>,
     #[cfg(unix)]
     tx_streams: Vec<(ConnectionId, WriteHalf<UnixStream>)>,
     #[cfg(windows)]
@@ -75,7 +77,7 @@ impl AsyncFrontendListener {
         };
 
         #[cfg(windows)]
-        let listener = match TcpListener::bind("127.0.0.1:5252").await {
+        let listener = match TcpListener::bind(crate::SERVICE_ADDR).await {
             Ok(ls) => ls,
             // some other lan-mouse instance has bound the socket in the meantime
             Err(e) if e.kind() == ErrorKind::AddrInUse => {
@@ -133,10 +135,7 @@ impl Stream for AsyncFrontendListener {
         // woken up for further requests.
         while let Poll::Ready(Some((id, line))) = self.line_streams.poll_next_unpin(cx) {
             match line {
-                Some(l) => {
-                    let request = serde_json::from_str(l.as_str()).map_err(|e| e.into());
-                    return Poll::Ready(Some(request));
-                }
+                Some(l) => return Poll::Ready(Some(l)),
                 // drops the connection, which tells the frontend that we read everything
                 None => self.tx_streams.retain(|(tx_id, _)| *tx_id != id),
             }
@@ -149,9 +148,20 @@ impl Stream for AsyncFrontendListener {
             let id = self.next_id;
             self.next_id += 1;
             // A connection that failed keeps returning errors: stop at the first.
+            // Also stop at the first line that is not a request: any website can
+            // make the browser connect to this port, its requests start with a
+            // HTTP header and must not get to the point where they send commands.
+            let mut valid = true;
             let lines = LinesStream::new(lines)
                 .map(Result::ok)
                 .take_while(|line| future::ready(line.is_some()))
+                .filter_map(future::ready)
+                .take_while(move |line| {
+                    let proceed = valid;
+                    valid = serde_json::from_str::<FrontendRequest>(line).is_ok();
+                    future::ready(proceed)
+                })
+                .map(|line| Some(serde_json::from_str(&line).map_err(IpcError::from)))
                 .chain(stream::once(future::ready(None)))
                 .map(move |line| (id, line));
             self.line_streams.push(lines.boxed());
@@ -191,6 +201,25 @@ mod tests {
             .expect("request not received")
             .unwrap()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn browser_can_not_send_requests() {
+        let (mut listener, addr) = listener().await;
+        let mut browser = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(next(&mut listener).await, FrontendRequest::Sync);
+        browser
+            .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\n\r\n\"SaveConfiguration\"\n")
+            .await
+            .unwrap();
+        let first = timeout(Duration::from_secs(2), listener.next()).await;
+        assert!(first.unwrap().unwrap().is_err());
+        let second = timeout(Duration::from_millis(300), listener.next()).await;
+        assert!(second.is_err(), "the request after the header was accepted");
+        // the connection is closed
+        let mut rest = vec![];
+        let read = timeout(Duration::from_secs(2), browser.read_to_end(&mut rest)).await;
+        assert!(read.is_ok());
     }
 
     #[tokio::test]

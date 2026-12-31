@@ -26,7 +26,7 @@ Lan Mouse is an open-source Software KVM sharing mouse/keyboard input across loc
 - **input-capture:** Reads OS events into a `Stream<CaptureEvent>`. Backends tried in priority order (libei → layer-shell → X11 → fallback). Tracks `pressed_keys` to avoid stuck modifiers. `position_map` queues events when multiple clients share a screen edge. `InputCaptureProxy` wraps `InputCapture` for callers that must cope with capture being unavailable: it remembers captures and re-creates them after `reenable()`.
 - **input-emulation:** Replays events via the `Emulation` trait (`consume`, `create`, `destroy`, `terminate`). Maintains `pressed_keys` and releases them on disconnect. `InputEmulationProxy` wraps `InputEmulation` and discards input while emulation is unavailable.
 - **lan-mouse-proto:** Network wire format (`ProtoEvent`) exchanged between peers over DTLS/UDP (`src/listen.rs`, `src/connect.rs`). Version bumps required when serialization changes; round-trip and golden-byte tests live in the crate.
-- **lan-mouse-ipc:** Local frontend ↔ daemon channel (`FrontendRequest` / `FrontendEvent`), not part of the event path. Unix socket on Unix, TCP `127.0.0.1:5252` on Windows.
+- **lan-mouse-ipc:** Local frontend ↔ daemon channel (`FrontendRequest` / `FrontendEvent`), not part of the event path. Unix socket on Unix, TCP `127.0.0.1:5253` on Windows.
 - **input-event:** Shared scancode enums and abstract event types—extend here, don't duplicate translations.
 
 **Physical events only.** Peers exchange physical input, never characters or layout-dependent key meanings (such as X11/XKB keysyms):

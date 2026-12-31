@@ -14,11 +14,12 @@ Baseline verified: `cargo build --release --no-default-features` builds on Windo
 - P1 clipboard text + image: done (`mwb-share/src/board.rs`, `engine.rs`). Input events stay on DTLS/UDP,
   everything else uses a separate TCP connection with mutual TLS pinned to the authorized fingerprints.
 - P2 file transfer: done. Copied files are sent when the pointer moves over to the other computer.
-  Not yet: cancelling a running transfer when its sender is revoked, progress for the user (P4).
+  Not yet: cancelling a running transfer when its sender is revoked.
 - P3 drag-and-drop (new, not in mouskip): while the pointer is on the remote screen and a drag with files is
   active on the sender, create a transparent drop-target/drag-source window (Windows OLE `IDropTarget` /
   `DoDragDrop`) so a drag started on PC A can be dropped on PC B.
-- P4 UI: Windows tray app (no GTK) with status, peers, progress, open-folder, settings.
+- P4 UI: done (`mwb-tray`): tray icon, notifications, settings window (egui), autostart. The window is a separate
+  process, both talk to the service with `lan-mouse-ipc` (port 5253, upstream uses 5252).
 - P5 hardening: tests, firewall rule + service install, installer, signed-hash release notes.
 
 ## Rules

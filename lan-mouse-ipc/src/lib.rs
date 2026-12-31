@@ -4,6 +4,7 @@ use std::{
     fmt::Display,
     io,
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     str::FromStr,
 };
 use thiserror::Error;
@@ -11,7 +12,7 @@ use thiserror::Error;
 #[cfg(unix)]
 use std::{
     env,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use serde::{Deserialize, Serialize};
@@ -59,6 +60,11 @@ pub enum IpcError {
 }
 
 pub const DEFAULT_PORT: u16 = 4242;
+
+/// Address of the service on Windows. Upstream Lan Mouse uses port 5252, a
+/// frontend must not end up talking to the service of the other program.
+#[cfg(windows)]
+pub(crate) const SERVICE_ADDR: &str = "127.0.0.1:5253";
 
 #[derive(Debug, Default, Eq, Hash, PartialEq, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -228,6 +234,41 @@ pub enum FrontendEvent {
     IncomingDisconnected(SocketAddr),
     /// failed connection attempt (approval for fingerprint required)
     ConnectionAttempt { fingerprint: String },
+    /// clipboard and file sharing settings
+    ShareStatus(ShareStatus),
+    /// a file transfer started, progressed or ended
+    Transfer(Transfer),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareStatus {
+    /// whether files can be received at all
+    pub running: bool,
+    /// whether the clipboard is shared
+    pub clipboard: bool,
+    /// folder for received files
+    pub download_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Transfer {
+    pub id: u64,
+    /// true if this device receives the files
+    pub incoming: bool,
+    /// name of the other device
+    pub peer: String,
+    pub files: u32,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub state: TransferState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransferState {
+    Running,
+    /// received files and folders, empty if this device sent them
+    Done(Vec<PathBuf>),
+    Failed(String),
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
@@ -236,6 +277,19 @@ pub enum FrontendRequest {
     Activate(ClientHandle, bool),
     /// add a new client
     Create,
+    /// add a client with these settings and activate it
+    Add {
+        hostname: Option<String>,
+        ips: Vec<IpAddr>,
+        port: u16,
+        pos: Position,
+    },
+    /// turn sharing of the clipboard on or off
+    ShareClipboard(bool),
+    /// change the folder for received files
+    SetDownloadDir(PathBuf),
+    /// terminate the service
+    Shutdown,
     /// change the listen port (recreate udp listener)
     ChangePort(u16),
     /// remove a client
@@ -337,5 +391,5 @@ pub fn is_service_running() -> bool {
 /// Check if a lan-mouse service is already running by probing the IPC socket.
 #[cfg(windows)]
 pub fn is_service_running() -> bool {
-    std::net::TcpStream::connect("127.0.0.1:5252").is_ok()
+    std::net::TcpStream::connect(SERVICE_ADDR).is_ok()
 }

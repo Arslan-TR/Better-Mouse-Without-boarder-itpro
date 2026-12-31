@@ -4,15 +4,26 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 
-use lan_mouse_ipc::{ClientConfig, ClientState};
-use mwb_share::{Engine, Identity, Peer};
+use lan_mouse_ipc::{ClientConfig, ClientState, FrontendEvent, ShareStatus, Transfer, TransferState};
+use mwb_share::{Engine, Identity, Peer, Update};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use webrtc_dtls::crypto::Certificate;
 
 use crate::config::Config;
 
-#[derive(Default)]
+pub(crate) enum ShareEvent {
+    /// an unknown device wants to connect
+    Unauthorized(String),
+    Update(Update),
+}
+
 pub(crate) struct Share {
     engine: Option<Engine>,
+    events: UnboundedReceiver<ShareEvent>,
+    // keeps `events` open if there is no engine
+    _events_tx: UnboundedSender<ShareEvent>,
+    listening: bool,
+    authorized: Arc<RwLock<HashMap<String, String>>>,
     /// fingerprint => address of the devices that are connected to this one
     connected: HashMap<String, SocketAddr>,
     peers: Vec<Peer>,
@@ -25,27 +36,71 @@ impl Share {
         cert: &Certificate,
         authorized: Arc<RwLock<HashMap<String, String>>>,
     ) -> Self {
+        let (events_tx, events) = unbounded_channel();
+        let mut share = Self {
+            engine: None,
+            events,
+            _events_tx: events_tx.clone(),
+            listening: false,
+            authorized: authorized.clone(),
+            connected: HashMap::new(),
+            peers: vec![],
+        };
         if !config.share_enabled() {
             log::info!("clipboard and file sharing is disabled");
-            return Self::default();
+            return share;
         }
         let engine = Identity::from_pem(&cert.serialize_pem())
             .map_err(std::io::Error::other)
             .and_then(|identity| {
-                let authorize =
-                    Arc::new(move |fp: &str| authorized.read().expect("lock").contains_key(fp));
-                Engine::start(identity, authorize, config.share_settings(config.port()))
+                let attempts = events_tx.clone();
+                let authorize = Arc::new(move |fp: &str| {
+                    let authorized = authorized.read().expect("lock").contains_key(fp);
+                    if !authorized {
+                        let _ = attempts.send(ShareEvent::Unauthorized(fp.to_owned()));
+                    }
+                    authorized
+                });
+                let (updates_tx, mut updates) = unbounded_channel();
+                tokio::task::spawn_local(async move {
+                    while let Some(update) = updates.recv().await {
+                        let _ = events_tx.send(ShareEvent::Update(update));
+                    }
+                });
+                let settings = config.share_settings(config.port());
+                Engine::start(identity, authorize, settings, updates_tx)
             });
         match engine {
-            Ok(engine) => Self {
-                engine: Some(engine),
-                ..Default::default()
-            },
-            Err(e) => {
-                log::error!("clipboard and file sharing is not available: {e}");
-                Self::default()
-            }
+            Ok(engine) => share.engine = Some(engine),
+            Err(e) => log::error!("clipboard and file sharing is not available: {e}"),
         }
+        share
+    }
+
+    pub(crate) async fn event(&mut self) -> ShareEvent {
+        self.events.recv().await.expect("channel closed")
+    }
+
+    pub(crate) fn set_listening(&mut self, listening: bool) {
+        self.listening = listening;
+    }
+
+    pub(crate) fn status(&self, config: &Config) -> ShareStatus {
+        let settings = config.share_settings(0);
+        ShareStatus {
+            running: self.engine.is_some() && self.listening,
+            clipboard: self.engine.is_some() && settings.clipboard,
+            download_dir: settings.download_dir,
+        }
+    }
+
+    pub(crate) fn connected_devices(&self) -> impl Iterator<Item = FrontendEvent> + '_ {
+        self.connected
+            .iter()
+            .map(|(fingerprint, addr)| FrontendEvent::DeviceConnected {
+                addr: *addr,
+                fingerprint: fingerprint.clone(),
+            })
     }
 
     pub(crate) fn update_settings(&self, config: &Config, port: u16) {
@@ -84,7 +139,9 @@ impl Share {
 
     pub(crate) fn crossed_to_incoming(&self, addr: SocketAddr, fingerprint: &str, port: u16) {
         if let Some(engine) = &self.engine {
-            engine.crossed(incoming(addr, fingerprint, port));
+            let mut peer = incoming(addr, fingerprint, port);
+            peer.name = name_of(fingerprint, &self.authorized.read().expect("lock"));
+            engine.crossed(peer);
         }
     }
 }
@@ -111,6 +168,43 @@ fn outgoing(
             .map(|ip| SocketAddr::new(ip, config.port))
             .collect(),
         fingerprint,
+        name: config
+            .hostname
+            .clone()
+            .or(state.ips.iter().min().map(|ip| ip.to_string()))
+            .unwrap_or_default(),
+    })
+}
+
+/// Shown until the user picks a better name.
+fn name_of(fingerprint: &str, authorized: &HashMap<String, String>) -> String {
+    authorized
+        .get(fingerprint)
+        .filter(|name| !name.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| fingerprint.chars().take(11).collect())
+}
+
+pub(crate) fn to_frontend(
+    transfer: mwb_share::Transfer,
+    authorized: &HashMap<String, String>,
+) -> FrontendEvent {
+    FrontendEvent::Transfer(Transfer {
+        id: transfer.id,
+        incoming: transfer.incoming,
+        peer: if transfer.incoming {
+            name_of(&transfer.peer, authorized)
+        } else {
+            transfer.peer
+        },
+        files: transfer.files,
+        done_bytes: transfer.done,
+        total_bytes: transfer.total,
+        state: match transfer.state {
+            mwb_share::TransferState::Running => TransferState::Running,
+            mwb_share::TransferState::Done(roots) => TransferState::Done(roots),
+            mwb_share::TransferState::Failed(error) => TransferState::Failed(error),
+        },
     })
 }
 
@@ -120,6 +214,7 @@ fn incoming(addr: SocketAddr, fingerprint: &str, port: u16) -> Peer {
     Peer {
         addrs: vec![SocketAddr::new(addr.ip(), port)],
         fingerprint: Some(fingerprint.to_owned()),
+        name: addr.ip().to_string(),
     }
 }
 
@@ -181,10 +276,12 @@ mod tests {
                 Peer {
                     addrs: vec!["10.0.0.2:5000".parse().unwrap()],
                     fingerprint: Some("aa".into()),
+                    name: "10.0.0.2".into(),
                 },
                 Peer {
                     addrs: vec!["10.0.0.9:4242".parse().unwrap()],
                     fingerprint: Some("bb".into()),
+                    name: "10.0.0.9".into(),
                 },
             ]
         );

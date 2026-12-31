@@ -72,10 +72,12 @@ pub trait Board {
 
 pub enum BoardCommand {
     Write(Content),
-    /// a file transfer from this peer started
-    TransferStarted(String),
+    /// a file transfer started
+    TransferStarted(u64),
     /// ... and finished: offer the files, unless the clipboard was used meanwhile
-    TransferDone(String, Vec<PathBuf>),
+    TransferDone(u64, Vec<PathBuf>),
+    /// ... or failed
+    TransferFailed(u64),
 }
 
 struct Watcher<B> {
@@ -85,7 +87,8 @@ struct Watcher<B> {
     known: Option<[u8; 32]>,
     /// counts clipboard changes, local and remote
     changes: u64,
-    transfers: HashMap<String, u64>,
+    /// id => value of `changes` when it started
+    transfers: HashMap<u64, u64>,
 }
 
 impl<B: Board> Watcher<B> {
@@ -147,11 +150,14 @@ impl<B: Board> Watcher<B> {
     fn command(&mut self, command: BoardCommand) {
         match command {
             BoardCommand::Write(content) => self.write(&content),
-            BoardCommand::TransferStarted(from) => {
-                self.transfers.insert(from, self.changes);
+            BoardCommand::TransferStarted(id) => {
+                self.transfers.insert(id, self.changes);
             }
-            BoardCommand::TransferDone(from, roots) => {
-                if self.transfers.remove(&from) == Some(self.changes) {
+            BoardCommand::TransferFailed(id) => {
+                self.transfers.remove(&id);
+            }
+            BoardCommand::TransferDone(id, roots) => {
+                if self.transfers.remove(&id) == Some(self.changes) {
                     self.write(&Content::Files(roots));
                 }
             }
@@ -434,14 +440,14 @@ mod tests {
         let board = FakeBoard::default();
         let mut w = Watcher::new(board.clone());
         let files = vec![PathBuf::from("x")];
-        w.command(BoardCommand::TransferStarted("p".into()));
-        w.command(BoardCommand::TransferDone("p".into(), files.clone()));
+        w.command(BoardCommand::TransferStarted(1));
+        w.command(BoardCommand::TransferDone(1, files.clone()));
         assert_eq!(board.content(), Some(Content::Files(files.clone())));
 
-        w.command(BoardCommand::TransferStarted("p".into()));
+        w.command(BoardCommand::TransferStarted(1));
         board.copy(text("newer"));
         assert!(w.poll().is_some());
-        w.command(BoardCommand::TransferDone("p".into(), files));
+        w.command(BoardCommand::TransferDone(1, files));
         assert_eq!(board.content(), Some(text("newer")));
     }
 

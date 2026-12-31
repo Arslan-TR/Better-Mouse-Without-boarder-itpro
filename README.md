@@ -30,6 +30,25 @@ Focus lies on performance, ease of use and a maintainable implementation that ca
 </picture>
 
 
+## Windows tray application
+
+`better-mwb.exe` is all that is needed on Windows, without GTK: tray icon, settings window and service in one file.
+It is available in Turkish and English.
+
+```sh
+cargo build --release -p mwb-tray   # target/release/better-mwb.exe
+```
+
+1. Close upstream Lan Mouse if it is running, both use port 4242. Start `better-mwb.exe` on both computers and allow
+   it in the Windows firewall for private networks.
+2. On the first computer, enter the name or IP address of the second one and the side it is on. The settings window
+   of the second computer shows both at the bottom.
+3. Move the pointer over that edge. The second computer asks for permission: compare the code, then allow it.
+4. To share clipboard and files, the first computer has to allow the second one, too. It asks as soon as something
+   is copied, or do steps 2 and 3 in the other direction.
+
+Settings are stored in `%LOCALAPPDATA%\better-mwb`, separate from those of upstream Lan Mouse.
+
 ## Clipboard and file sharing
 
 Not part of upstream Lan Mouse.

@@ -119,7 +119,7 @@ async fn files_roundtrip_with_folders_and_no_overwrite() {
     let sender = Sender::new(&a, allow(&[&b])).unwrap();
     let paths = vec![src.path().join("a.txt"), src.path().join("folder")];
     for round in 0..2 {
-        sender.send_files(addr, Some(&b.fingerprint()), paths.clone(), |_, _| {}).await.unwrap();
+        sender.send_files(addr, Some(&b.fingerprint()), paths.clone(), |_, _, _| {}).await.unwrap();
         loop {
             if let ShareEvent::FilesReceived { paths, roots, .. } = next(&mut rx).await {
                 assert_eq!(paths.len(), 3, "round {round}");

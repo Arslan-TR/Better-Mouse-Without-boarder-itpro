@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -21,11 +22,17 @@ pub const IDLE: Duration = Duration::from_secs(30);
 pub enum ShareEvent {
     Text { from: String, text: String },
     Image { from: String, width: u32, height: u32, rgba: Vec<u8> },
-    FilesStarted { from: String, count: u32, total_bytes: u64 },
-    Progress { from: String, done: u64, total: u64 },
+    FilesStarted { id: u64, from: String, count: u32, total_bytes: u64 },
+    Progress { id: u64, done: u64 },
     /// `roots` are the top level files and folders, `paths` every file.
-    FilesReceived { from: String, roots: Vec<PathBuf>, paths: Vec<PathBuf> },
-    Failed { from: String, error: String },
+    FilesReceived { id: u64, roots: Vec<PathBuf>, paths: Vec<PathBuf> },
+    Failed { id: u64, error: String },
+}
+
+/// Unique for every transfer in this process, sent or received.
+pub fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 async fn with_idle<T>(fut: impl std::future::Future<Output = io::Result<T>>) -> io::Result<T> {
@@ -45,13 +52,14 @@ pub async fn handle<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let result = receive(&mut stream, &from, &download_dir, &events).await;
+    let id = next_id();
+    let result = receive(&mut stream, id, &from, &download_dir, &events).await;
     let status = if result.is_ok() { STATUS_OK } else { STATUS_FAILED };
     let _ = stream.write_u8(status).await;
     let _ = stream.shutdown().await;
     if let Err(e) = &result {
         let _ = events.send(ShareEvent::Failed {
-            from,
+            id,
             error: e.to_string(),
         });
     }
@@ -60,6 +68,7 @@ where
 
 async fn receive<S>(
     stream: &mut S,
+    id: u64,
     from: &str,
     download_dir: &Path,
     events: &UnboundedSender<ShareEvent>,
@@ -100,13 +109,14 @@ where
             });
             Ok(())
         }
-        KIND_FILES => receive_files(stream, from, download_dir, events).await,
+        KIND_FILES => receive_files(stream, id, from, download_dir, events).await,
         other => Err(invalid(format!("unknown message kind {other}"))),
     }
 }
 
 async fn receive_files<S>(
     stream: &mut S,
+    id: u64,
     from: &str,
     download_dir: &Path,
     events: &UnboundedSender<ShareEvent>,
@@ -125,6 +135,7 @@ where
     }
     let total: u64 = manifest.iter().map(|f| f.size).sum();
     let _ = events.send(ShareEvent::FilesStarted {
+        id,
         from: from.into(),
         count: manifest.len() as u32,
         total_bytes: total,
@@ -134,12 +145,12 @@ where
     // All or nothing: the guard removes everything this transfer created
     // unless it completes, also when the task is cancelled mid-transfer.
     let mut created = Created::default();
-    write_all_files(stream, from, download_dir, &manifest, &rels, total, events, &mut created).await?;
+    write_all_files(stream, id, download_dir, &manifest, &rels, events, &mut created).await?;
     let paths = std::mem::take(&mut created.files);
     let roots = std::mem::take(&mut created.roots);
     created.folders.clear();
     let _ = events.send(ShareEvent::FilesReceived {
-        from: from.into(),
+        id,
         roots,
         paths,
     });
@@ -198,11 +209,10 @@ impl Drop for Created {
 #[allow(clippy::too_many_arguments)]
 async fn write_all_files<S>(
     stream: &mut S,
-    from: &str,
+    id: u64,
     download_dir: &Path,
     manifest: &[FileEntry],
     rels: &[PathBuf],
-    total: u64,
     events: &UnboundedSender<ShareEvent>,
     created: &mut Created,
 ) -> io::Result<()>
@@ -225,7 +235,7 @@ where
             done += want as u64;
             if last.elapsed() >= Duration::from_millis(250) {
                 last = Instant::now();
-                let _ = events.send(ShareEvent::Progress { from: from.into(), done, total });
+                let _ = events.send(ShareEvent::Progress { id, done });
             }
         }
         file.flush().await?;
@@ -236,6 +246,6 @@ where
             return Err(invalid(format!("checksum mismatch for {:?}", entry.name)));
         }
     }
-    let _ = events.send(ShareEvent::Progress { from: from.into(), done, total });
+    let _ = events.send(ShareEvent::Progress { id, done });
     Ok(())
 }

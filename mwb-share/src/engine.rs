@@ -7,20 +7,20 @@
 //! Runs on its own threads: hashing and encrypting a large file must not
 //! delay mouse and keyboard events.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinSet;
 
 use crate::board::{self, Board, BoardCommand, Content, SystemBoard};
-use crate::receive::ShareEvent;
+use crate::receive::{next_id, ShareEvent};
 use crate::send::Sender;
 use crate::server::ShareServer;
 use crate::tls::{Authorize, Identity};
@@ -35,8 +35,38 @@ pub struct Settings {
     pub clipboard: bool,
 }
 
+/// What the engine is doing, for the user interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    /// whether files can be received
+    Listening(bool),
+    Transfer(Transfer),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transfer {
+    pub id: u64,
+    pub incoming: bool,
+    /// name of the peer if this computer sends, its fingerprint otherwise
+    pub peer: String,
+    pub files: u32,
+    pub done: u64,
+    pub total: u64,
+    pub state: TransferState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferState {
+    Running,
+    /// top level files and folders that were received
+    Done(Vec<PathBuf>),
+    Failed(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
+    /// for messages
+    pub name: String,
     /// tried in order
     pub addrs: Vec<SocketAddr>,
     /// who is expected there; any authorized peer if `None`
@@ -63,14 +93,20 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(identity: Identity, authorize: Authorize, settings: Settings) -> io::Result<Self> {
-        Self::start_with(identity, authorize, settings, SystemBoard::new)
+    pub fn start(
+        identity: Identity,
+        authorize: Authorize,
+        settings: Settings,
+        updates: UnboundedSender<Update>,
+    ) -> io::Result<Self> {
+        Self::start_with(identity, authorize, settings, updates, SystemBoard::new)
     }
 
     fn start_with<B: Board + 'static>(
         identity: Identity,
         authorize: Authorize,
         settings: Settings,
+        updates: UnboundedSender<Update>,
         open_board: impl FnOnce() -> Result<B, String> + Send + 'static,
     ) -> io::Result<Self> {
         let sender = Sender::new(&identity, authorize.clone()).map_err(io::Error::other)?;
@@ -111,6 +147,8 @@ impl Engine {
                     clips: JoinSet::new(),
                     files: JoinSet::new(),
                     done_tx,
+                    updates,
+                    incoming: HashMap::new(),
                 };
                 runtime.block_on(state.run(command_rx, changed_rx, events_rx, done_rx));
                 // drops running transfers, which removes their partial files
@@ -172,6 +210,8 @@ struct State {
     clips: JoinSet<()>,
     files: JoinSet<()>,
     done_tx: UnboundedSender<Done>,
+    updates: UnboundedSender<Update>,
+    incoming: HashMap<u64, Transfer>,
 }
 
 impl State {
@@ -240,11 +280,13 @@ impl State {
                         self.settings.download_dir
                     );
                     self.server = Some(server);
+                    let _ = self.updates.send(Update::Listening(true));
                     return;
                 }
                 Err(e) => log::warn!("could not listen on TCP {addr}: {e}"),
             }
         }
+        let _ = self.updates.send(Update::Listening(false));
         log::error!("nothing can be received: TCP {addr} is not available");
     }
 
@@ -288,12 +330,13 @@ impl State {
         let peer = peer.clone();
         let done = self.done_tx.clone();
         let generation = self.generation;
+        let updates = self.updates.clone();
         let set = match *content {
             Content::Files(_) => &mut self.files,
             _ => &mut self.clips,
         };
         set.spawn(async move {
-            let result = send(&sender, &peer, &content).await;
+            let result = send(&sender, &peer, &content, &updates).await;
             match &result {
                 Ok(addr) => log::info!("sent {content:?} to {addr}"),
                 Err(e) => log::warn!("could not send {content:?} to {:?}: {e}", peer.addrs),
@@ -308,20 +351,45 @@ impl State {
             ShareEvent::Image { width, height, rgba, .. } => {
                 self.apply(Content::Image { width, height, rgba })
             }
-            ShareEvent::FilesStarted { from, count, total_bytes } => {
+            ShareEvent::FilesStarted { id, from, count, total_bytes } => {
                 log::info!("receiving {count} file(s), {total_bytes} bytes");
-                let _ = self.board.send(BoardCommand::TransferStarted(from));
+                let _ = self.board.send(BoardCommand::TransferStarted(id));
+                let transfer = Transfer {
+                    id,
+                    incoming: true,
+                    peer: from,
+                    files: count,
+                    done: 0,
+                    total: total_bytes,
+                    state: TransferState::Running,
+                };
+                self.incoming.insert(id, transfer.clone());
+                let _ = self.updates.send(Update::Transfer(transfer));
             }
-            ShareEvent::Progress { done, total, .. } => {
-                log::debug!("received {done} of {total} bytes")
-            }
-            ShareEvent::FilesReceived { from, roots, paths } => {
-                log::info!("received {} file(s) in {:?}", paths.len(), self.settings.download_dir);
-                if self.settings.clipboard {
-                    let _ = self.board.send(BoardCommand::TransferDone(from, roots));
+            ShareEvent::Progress { id, done } => {
+                if let Some(transfer) = self.incoming.get_mut(&id) {
+                    transfer.done = done;
+                    let _ = self.updates.send(Update::Transfer(transfer.clone()));
                 }
             }
-            ShareEvent::Failed { error, .. } => log::warn!("receiving failed: {error}"),
+            ShareEvent::FilesReceived { id, roots, paths } => {
+                log::info!("received {} file(s) in {:?}", paths.len(), self.settings.download_dir);
+                if self.settings.clipboard {
+                    let _ = self.board.send(BoardCommand::TransferDone(id, roots.clone()));
+                }
+                self.ended(id, TransferState::Done(roots));
+            }
+            ShareEvent::Failed { id, error } => {
+                log::warn!("receiving failed: {error}");
+                let _ = self.board.send(BoardCommand::TransferFailed(id));
+                self.ended(id, TransferState::Failed(error));
+            }
+        }
+    }
+
+    fn ended(&mut self, id: u64, state: TransferState) {
+        if let Some(transfer) = self.incoming.remove(&id) {
+            let _ = self.updates.send(Update::Transfer(Transfer { state, ..transfer }));
         }
     }
 
@@ -340,8 +408,27 @@ impl State {
 }
 
 /// Try the addresses of a peer in order, returns the one that worked.
-async fn send(sender: &Sender, peer: &Peer, content: &Content) -> io::Result<SocketAddr> {
+async fn send(
+    sender: &Sender,
+    peer: &Peer,
+    content: &Content,
+    updates: &UnboundedSender<Update>,
+) -> io::Result<SocketAddr> {
     let fingerprint = peer.fingerprint.as_deref();
+    let mut transfer = Transfer {
+        id: next_id(),
+        incoming: false,
+        peer: peer.name.clone(),
+        files: 0,
+        done: 0,
+        total: 0,
+        state: TransferState::Running,
+    };
+    let report = |transfer: &Transfer| {
+        if matches!(content, Content::Files(_)) {
+            let _ = updates.send(Update::Transfer(transfer.clone()));
+        }
+    };
     let mut last = io::Error::other("no address");
     for &addr in &peer.addrs {
         let result = match content {
@@ -350,14 +437,29 @@ async fn send(sender: &Sender, peer: &Peer, content: &Content) -> io::Result<Soc
                 sender.send_image(addr, fingerprint, *width, *height, rgba).await
             }
             Content::Files(paths) => {
-                sender.send_files(addr, fingerprint, paths.clone(), |_, _| {}).await
+                let mut last = Instant::now();
+                let progress = |files, done, total| {
+                    if done == 0 || last.elapsed() >= Duration::from_millis(250) {
+                        last = Instant::now();
+                        (transfer.files, transfer.done, transfer.total) = (files, done, total);
+                        report(&transfer);
+                    }
+                };
+                sender.send_files(addr, fingerprint, paths.clone(), progress).await
             }
         };
         match result {
-            Ok(()) => return Ok(addr),
+            Ok(()) => {
+                transfer.done = transfer.total;
+                transfer.state = TransferState::Done(vec![]);
+                report(&transfer);
+                return Ok(addr);
+            }
             Err(e) => last = e,
         }
     }
+    transfer.state = TransferState::Failed(last.to_string());
+    report(&transfer);
     Err(last)
 }
 
@@ -372,6 +474,7 @@ mod tests {
         board: FakeBoard,
         dir: tempfile::TempDir,
         peer: Peer,
+        updates: UnboundedReceiver<Update>,
     }
 
     fn identity() -> Identity {
@@ -395,18 +498,21 @@ mod tests {
         };
         let fp = trusted.fingerprint();
         let b = board.clone();
+        let (updates_tx, updates) = unbounded_channel();
         let engine = Engine::start_with(
             id.clone(),
             Arc::new(move |f: &str| f == fp),
             settings,
+            updates_tx,
             move || Ok(b),
         )
         .unwrap();
         let peer = Peer {
             addrs: vec![SocketAddr::from(([127, 0, 0, 1], port))],
             fingerprint: Some(id.fingerprint()),
+            name: "pc".into(),
         };
-        Computer { engine, board, dir, peer }
+        Computer { engine, board, dir, peer, updates }
     }
 
     /// Two computers that know and trust each other.
@@ -451,7 +557,7 @@ mod tests {
 
     #[test]
     fn files_wait_for_the_pointer_and_are_sent_once() {
-        let (a, b) = office(true);
+        let (mut a, mut b) = office(true);
         let src = tempfile::tempdir().unwrap();
         let file = src.path().join("rapor.txt");
         std::fs::write(&file, b"icerik").unwrap();
@@ -466,6 +572,25 @@ mod tests {
             b.board.content() == Some(Content::Files(vec![received.clone()]))
         });
         assert_eq!(std::fs::read(&received).unwrap(), b"icerik");
+        let last = |updates: &mut UnboundedReceiver<Update>| {
+            let mut last = None;
+            eventually("end of the transfer is reported", || {
+                while let Ok(update) = updates.try_recv() {
+                    if let Update::Transfer(t) = update {
+                        last = Some(t);
+                    }
+                }
+                last.as_ref().is_some_and(|t| t.state != TransferState::Running)
+            });
+            last.unwrap()
+        };
+        let sent = last(&mut a.updates);
+        assert_eq!(sent.state, TransferState::Done(vec![]));
+        assert_eq!((sent.incoming, sent.files, sent.done, sent.total), (false, 1, 6, 6));
+        assert_eq!(sent.peer, "pc");
+        let got = last(&mut b.updates);
+        assert_eq!((got.incoming, got.files, got.done, got.total), (true, 1, 6, 6));
+        assert_eq!(got.state, TransferState::Done(vec![received.clone()]));
 
         a.engine.crossed(b.peer.clone());
         std::thread::sleep(Duration::from_millis(500));
@@ -479,6 +604,7 @@ mod tests {
         let offline = Peer {
             addrs: vec![SocketAddr::from(([127, 0, 0, 1], free_port()))],
             fingerprint: None,
+            name: "offline".into(),
         };
         a.engine.set_peers(vec![offline]);
         std::thread::sleep(Duration::from_millis(500));

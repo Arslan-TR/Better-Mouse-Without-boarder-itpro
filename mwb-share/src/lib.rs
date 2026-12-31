@@ -14,7 +14,7 @@ pub mod server;
 pub mod tls;
 pub mod wire;
 
-pub use engine::{Engine, Peer, Settings};
+pub use engine::{Engine, Peer, Settings, Transfer, TransferState, Update};
 pub use receive::ShareEvent;
 pub use send::Sender;
 pub use server::ShareServer;

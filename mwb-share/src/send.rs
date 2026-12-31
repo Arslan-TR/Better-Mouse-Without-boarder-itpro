@@ -64,19 +64,21 @@ impl Sender {
         finish(&mut s).await
     }
 
-    /// Send files and folders. `progress(done, total)` is called as bytes go out.
+    /// Send files and folders. `progress(files, done, total)` is called as bytes go out.
     pub async fn send_files(
         &self,
         addr: SocketAddr,
         peer_fp: Option<&str>,
         paths: Vec<PathBuf>,
-        progress: impl FnMut(u64, u64) + Send,
+        mut progress: impl FnMut(u32, u64, u64) + Send,
     ) -> io::Result<()> {
         let list = tokio::task::spawn_blocking(move || collect(&paths))
             .await
             .map_err(io::Error::other)??;
         let mut s = self.connect(addr, peer_fp).await?;
-        write_files(&mut s, &list, progress).await?;
+        let files = list.len() as u32;
+        progress(files, 0, list.iter().map(|f| f.size).sum());
+        write_files(&mut s, &list, |done, total| progress(files, done, total)).await?;
         finish(&mut s).await
     }
 }

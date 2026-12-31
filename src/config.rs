@@ -43,19 +43,20 @@ pub fn local_commit() -> [u8; 8] {
 const CONFIG_FILE_NAME: &str = "config.toml";
 const CERT_FILE_NAME: &str = "lan-mouse.pem";
 
+/// Not the directory of upstream Lan Mouse: it drops settings it does not know.
 pub(crate) fn default_path() -> Result<PathBuf, VarError> {
     #[cfg(unix)]
     let default_path = {
         let xdg_config_home =
             env::var("XDG_CONFIG_HOME").unwrap_or(format!("{}/.config", env::var("HOME")?));
-        format!("{xdg_config_home}/lan-mouse/")
+        format!("{xdg_config_home}/better-mwb/")
     };
 
     #[cfg(not(unix))]
     let default_path = {
         let app_data =
             env::var("LOCALAPPDATA").unwrap_or(format!("{}/.config", env::var("USERPROFILE")?));
-        format!("{app_data}\\lan-mouse\\")
+        format!("{app_data}\\better-mwb\\")
     };
     Ok(PathBuf::from(default_path))
 }
@@ -551,6 +552,21 @@ impl Config {
             // recognized, everywhere else sharing has to be turned on.
             clipboard: share.clipboard.unwrap_or(cfg!(windows)),
         }
+    }
+
+    fn share_mut(&mut self) -> &mut ShareToml {
+        self.config_toml
+            .get_or_insert_default()
+            .share
+            .get_or_insert_default()
+    }
+
+    pub(crate) fn set_share_clipboard(&mut self, clipboard: bool) {
+        self.share_mut().clipboard = Some(clipboard);
+    }
+
+    pub(crate) fn set_download_dir(&mut self, download_dir: PathBuf) {
+        self.share_mut().download_dir = Some(download_dir);
     }
 
     pub fn wait_for_window(&self) -> bool {
