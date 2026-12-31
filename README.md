@@ -1,3 +1,9 @@
+> [!NOTE]
+> **Better-Mouse-Without-boarder-itpro** is a fork of [feschber/lan-mouse](https://github.com/feschber/lan-mouse)
+> (GPL-3.0-or-later). It adds a clipboard and file sharing side channel (`mwb-share`: mutual TLS pinned to the
+> authorized certificate fingerprints, text / image / files, received files go to a configurable folder).
+> Work in progress, see [PLAN.md](PLAN.md). All credit for the input sharing core goes to the lan-mouse authors.
+
 # Lan Mouse
 
 [![CI](https://github.com/feschber/lan-mouse/actions/workflows/rust.yml/badge.svg)](https://github.com/feschber/lan-mouse/actions/workflows/rust.yml) [![Cachix](https://github.com/feschber/lan-mouse/actions/workflows/cachix.yml/badge.svg)](https://github.com/feschber/lan-mouse/actions/workflows/cachix.yml) [![Release](https://github.com/feschber/lan-mouse/actions/workflows/release.yml/badge.svg)](https://github.com/feschber/lan-mouse/actions/workflows/release.yml)
