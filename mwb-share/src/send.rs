@@ -70,6 +70,7 @@ impl Sender {
         addr: SocketAddr,
         peer_fp: Option<&str>,
         paths: Vec<PathBuf>,
+        dropped: bool,
         mut progress: impl FnMut(u32, u64, u64) + Send,
     ) -> io::Result<()> {
         let list = tokio::task::spawn_blocking(move || collect(&paths))
@@ -78,7 +79,8 @@ impl Sender {
         let mut s = self.connect(addr, peer_fp).await?;
         let files = list.len() as u32;
         progress(files, 0, list.iter().map(|f| f.size).sum());
-        write_files(&mut s, &list, |done, total| progress(files, done, total)).await?;
+        let kind = if dropped { KIND_DROPPED } else { KIND_FILES };
+        write_files(&mut s, kind, &list, |done, total| progress(files, done, total)).await?;
         finish(&mut s).await
     }
 }
@@ -170,6 +172,7 @@ pub fn collect(paths: &[PathBuf]) -> io::Result<Vec<Outgoing>> {
 
 pub async fn write_files<W: AsyncWrite + Unpin>(
     w: &mut W,
+    kind: u8,
     files: &[Outgoing],
     mut progress: impl FnMut(u64, u64),
 ) -> io::Result<()> {
@@ -178,7 +181,7 @@ pub async fn write_files<W: AsyncWrite + Unpin>(
         .map(|f| FileEntry { name: f.name.clone(), size: f.size })
         .collect();
     let total: u64 = files.iter().map(|f| f.size).sum();
-    write_header(w, KIND_FILES).await?;
+    write_header(w, kind).await?;
     write_manifest(w, &entries).await?;
     let mut done = 0u64;
     let mut buf = vec![0u8; CHUNK];

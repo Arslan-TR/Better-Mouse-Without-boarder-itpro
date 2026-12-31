@@ -18,6 +18,8 @@ pub const MAGIC: &[u8; 4] = b"MWB1";
 pub const KIND_TEXT: u8 = 1;
 pub const KIND_IMAGE: u8 = 2;
 pub const KIND_FILES: u8 = 3;
+/// files that were dropped, the clipboard is left alone
+pub const KIND_DROPPED: u8 = 4;
 
 pub const MAX_TEXT: u32 = 16 * 1024 * 1024;
 pub const MAX_IMAGE: u64 = 128 * 1024 * 1024;

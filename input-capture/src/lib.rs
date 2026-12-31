@@ -35,6 +35,8 @@ mod x11;
 /// fallback input capture (does not produce events)
 mod dummy;
 
+pub mod file_drag;
+
 pub type CaptureHandle = u64;
 
 #[derive(Copy, Clone, Debug, PartialEq)]

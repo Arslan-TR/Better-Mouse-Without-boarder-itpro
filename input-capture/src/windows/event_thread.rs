@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
     RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
@@ -25,7 +26,7 @@ use windows::core::{PCWSTR, w};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
     EDD_GET_DEVICE_INTERFACE_NAME, GetCursorPos, GetMessageTime, GetMessageW, GetPhysicalCursorPos,
-    GetSystemMetrics, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    GetSystemMetrics, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
     PeekMessageW, PostThreadMessageW, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP,
     RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN,
     RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
@@ -41,7 +42,7 @@ use input_event::{
     scancode::{self, Linux},
 };
 
-use super::{CaptureEvent, Position, display_util};
+use super::{CaptureEvent, Position, display_util, drop_window};
 
 pub(crate) struct EventThread {
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
@@ -143,6 +144,10 @@ thread_local! {
     /// captured events Windows let through anyway (hook timed out), and their distance
     static LEAKS: Cell<(u64, i64, i64)> = const { Cell::new((0, 0, 0)) };
     static LAST_LEAK_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Whether the left button is down, and if so, whether that is emulated
+    static LEFT_DOWN: Cell<Option<bool>> = const { Cell::new(None) };
+    /// drag that crossed the barrier, until the button is released or it ends
+    static DRAG: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 /// Live cursor position in physical pixels, the unit of `MSLLHOOKSTRUCT.pt`.
@@ -318,6 +323,7 @@ fn start_routine(
     };
 
     register_raw_mouse_input(window);
+    drop_window::prepare();
 
     /* run message loop */
     while let Some(msg) = get_msg() {
@@ -328,6 +334,7 @@ fn start_routine(
                 x if x == RequestType::Exit as usize => break,
                 x if x == RequestType::Release as usize => {
                     ACTIVE_CLIENT.take();
+                    cancel_drag();
                 }
                 x if x == RequestType::ClientUpdate as usize => {
                     let requests = {
@@ -353,6 +360,31 @@ fn start_routine(
             }
         }
     }
+}
+
+fn cancel_drag() {
+    if let Some(id) = DRAG.take() {
+        drop_window::cancelled(id);
+    }
+}
+
+/// Keeps track of the left button, returns `false` for our own input.
+fn track_left_button(wparam: WPARAM, lparam: LPARAM) -> bool {
+    let event: MSLLHOOKSTRUCT = unsafe { *(lparam.0 as *const MSLLHOOKSTRUCT) };
+    if event.dwExtraInfo == drop_window::TAG {
+        return false;
+    }
+    match wparam.0 as u32 {
+        WM_LBUTTONDOWN => LEFT_DOWN.set(Some(event.flags & LLMHF_INJECTED != 0)),
+        WM_LBUTTONUP => {
+            LEFT_DOWN.set(None);
+            if let Some(id) = DRAG.take() {
+                drop_window::released(id);
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
@@ -395,6 +427,10 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     ENTRY_POINT.replace(entry_point);
     ENTRY_TIME.set(mouse_low_level.time);
     PARKED_AT.set(None);
+    cancel_drag();
+    if let Some(emulated) = LEFT_DOWN.get() {
+        DRAG.set(drop_window::crossing(pos, entry_point, emulated));
+    }
 
     /* notify main thread */
     log::debug!("ENTERED @ {prev_pos:?} -> {curr_pos:?}");
@@ -405,6 +441,9 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
 }
 
 unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if ncode < 0 || !track_left_button(wparam, lparam) {
+        return CallNextHookEx(None, ncode, wparam, lparam);
+    }
     let active = check_client_activation(wparam, lparam);
 
     /* no client was active */
@@ -445,6 +484,13 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
     let Some(client) = ACTIVE_CLIENT.get() else {
         return CallNextHookEx(None, ncode, wparam, lparam);
     };
+
+    /* escape cancels a drag, as it does everywhere else */
+    let key: KBDLLHOOKSTRUCT = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
+    if key.vkCode == VK_ESCAPE.0 as u32 && drop_window::is_carrying() {
+        cancel_drag();
+        return LRESULT(1);
+    }
 
     /* convert to key event */
     let Some(key_event) = to_key_event(wparam, lparam) else {
@@ -516,9 +562,12 @@ fn handle_raw_input(lparam: LPARAM) {
     if raw.header.dwType != RIM_TYPEMOUSE.0 {
         return;
     }
+    let mouse = unsafe { raw.data.mouse };
+    if mouse.ulExtraInformation == drop_window::TAG as u32 {
+        return;
+    }
     HOOK_EVENTS_WITHOUT_RAW.set(0);
 
-    let mouse = unsafe { raw.data.mouse };
     /* absolute positions are left to the hook */
     let relative = mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 == 0;
     let (dx, dy) = (mouse.lLastX, mouse.lLastY);
@@ -673,6 +722,7 @@ fn update_clients(request: ClientUpdate) {
             if let Some(active_pos) = ACTIVE_CLIENT.get() {
                 if pos == active_pos {
                     let _ = ACTIVE_CLIENT.take();
+                    cancel_drag();
                 }
             }
             CLIENTS.with_borrow_mut(|clients| clients.remove(&pos));

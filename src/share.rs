@@ -2,8 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
+use input_capture::file_drag::{self, FileDrag};
 use lan_mouse_ipc::{ClientConfig, ClientState, FrontendEvent, ShareStatus, Transfer, TransferState};
 use mwb_share::{Engine, Identity, Peer, Update};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -15,6 +17,8 @@ pub(crate) enum ShareEvent {
     /// an unknown device wants to connect
     Unauthorized(String),
     Update(Update),
+    /// files are dragged over the edge of the screen
+    Drag(FileDrag),
 }
 
 pub(crate) struct Share {
@@ -71,7 +75,17 @@ impl Share {
                 Engine::start(identity, authorize, settings, updates_tx)
             });
         match engine {
-            Ok(engine) => share.engine = Some(engine),
+            Ok(engine) => {
+                share.engine = Some(engine);
+                let (drags_tx, mut drags) = unbounded_channel();
+                file_drag::enable(drags_tx);
+                let events = share._events_tx.clone();
+                tokio::task::spawn_local(async move {
+                    while let Some(drag) = drags.recv().await {
+                        let _ = events.send(ShareEvent::Drag(drag));
+                    }
+                });
+            }
             Err(e) => log::error!("clipboard and file sharing is not available: {e}"),
         }
         share
@@ -137,18 +151,44 @@ impl Share {
         }
     }
 
+    pub(crate) fn drop_on_client(
+        &self,
+        client: &(ClientConfig, ClientState),
+        paths: Vec<PathBuf>,
+    ) {
+        if let (Some(engine), Some(peer)) = (&self.engine, outgoing(client, &self.connected)) {
+            engine.drop_files(peer, paths);
+        }
+    }
+
+    pub(crate) fn drop_on_incoming(
+        &self,
+        addr: SocketAddr,
+        fingerprint: &str,
+        port: u16,
+        paths: Vec<PathBuf>,
+    ) {
+        if let Some(engine) = &self.engine {
+            engine.drop_files(self.named_incoming(addr, fingerprint, port), paths);
+        }
+    }
+
+    fn named_incoming(&self, addr: SocketAddr, fingerprint: &str, port: u16) -> Peer {
+        let mut peer = incoming(addr, fingerprint, port);
+        peer.name = name_of(fingerprint, &self.authorized.read().expect("lock"));
+        peer
+    }
+
     pub(crate) fn crossed_to_incoming(&self, addr: SocketAddr, fingerprint: &str, port: u16) {
         if let Some(engine) = &self.engine {
-            let mut peer = incoming(addr, fingerprint, port);
-            peer.name = name_of(fingerprint, &self.authorized.read().expect("lock"));
-            engine.crossed(peer);
+            engine.crossed(self.named_incoming(addr, fingerprint, port));
         }
     }
 }
 
 /// A device this one sends input to. Its port is configured, its fingerprint
 /// is only known if it is also connected to this device. Otherwise any
-/// authorized device is accepted there. That gives it nothing new: being
+/// authorized device is accepted there, also for dropped files. That gives it nothing new: being
 /// authorized already means full control over mouse and keyboard here.
 fn outgoing(
     (config, state): &(ClientConfig, ClientState),

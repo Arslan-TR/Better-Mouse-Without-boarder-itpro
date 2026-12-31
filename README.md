@@ -56,6 +56,10 @@ Not part of upstream Lan Mouse.
 - Copied **text and images** are sent to all connected devices right away.
 - Copied **files and folders** are sent when the pointer moves over to the other device. They are stored in
   `MouseWithoutBorders` on the desktop, existing files are never overwritten, and can be pasted there.
+- **Drag and drop** (Windows): drag files over the edge of the screen and release the button on the other device. They
+  are stored in the same folder, not where they are dropped, and the clipboard is left alone. Escape or moving back
+  cancels. When the pointer of device A drags files from device B back to A, they are sent as soon as it crosses the
+  edge. Files that only exist inside of a program (mail attachments, contents of a zip file) can not be dragged.
 - Content that password managers mark as private is not shared. This is only recognized on Windows, so on other
   systems the clipboard is not shared unless `clipboard = true` is set.
 

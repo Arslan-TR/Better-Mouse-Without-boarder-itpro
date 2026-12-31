@@ -22,7 +22,7 @@ pub const IDLE: Duration = Duration::from_secs(30);
 pub enum ShareEvent {
     Text { from: String, text: String },
     Image { from: String, width: u32, height: u32, rgba: Vec<u8> },
-    FilesStarted { id: u64, from: String, count: u32, total_bytes: u64 },
+    FilesStarted { id: u64, from: String, dropped: bool, count: u32, total_bytes: u64 },
     Progress { id: u64, done: u64 },
     /// `roots` are the top level files and folders, `paths` every file.
     FilesReceived { id: u64, roots: Vec<PathBuf>, paths: Vec<PathBuf> },
@@ -109,7 +109,10 @@ where
             });
             Ok(())
         }
-        KIND_FILES => receive_files(stream, id, from, download_dir, events).await,
+        kind @ (KIND_FILES | KIND_DROPPED) => {
+            let dropped = kind == KIND_DROPPED;
+            receive_files(stream, id, from, dropped, download_dir, events).await
+        }
         other => Err(invalid(format!("unknown message kind {other}"))),
     }
 }
@@ -118,6 +121,7 @@ async fn receive_files<S>(
     stream: &mut S,
     id: u64,
     from: &str,
+    dropped: bool,
     download_dir: &Path,
     events: &UnboundedSender<ShareEvent>,
 ) -> io::Result<()>
@@ -137,6 +141,7 @@ where
     let _ = events.send(ShareEvent::FilesStarted {
         id,
         from: from.into(),
+        dropped,
         count: manifest.len() as u32,
         total_bytes: total,
     });

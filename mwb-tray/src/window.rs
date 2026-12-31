@@ -755,8 +755,8 @@ impl Window {
             muted(
                 ui,
                 t(
-                    "Dosyalar, kopyaladıktan sonra fareyle diğer bilgisayara geçince gönderilir. Bunun için iki bilgisayar da birbirine izin vermiş olmalı.",
-                    "Files are sent when you move to the other computer after copying them. Both computers have to allow each other for this.",
+                    "Dosya göndermek için onu ekran kenarından diğer bilgisayara sürükleyip bırak ya da kopyalayıp fareyle oraya geç. Bunun için iki bilgisayar da birbirine izin vermiş olmalı.",
+                    "To send a file, drag it over the edge of the screen and drop it on the other computer, or copy it and move there. Both computers have to allow each other for this.",
                 ),
             );
             ui.separator();

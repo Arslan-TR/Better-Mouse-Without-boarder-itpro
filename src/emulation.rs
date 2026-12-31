@@ -43,6 +43,10 @@ pub(crate) enum EmulationEvent {
         fingerprint: String,
     },
     /// connection closed
+    /// the device controlled the pointer until it crossed the edge towards it
+    PointerReturned {
+        addr: SocketAddr,
+    },
     Disconnected {
         addr: SocketAddr,
     },
@@ -180,6 +184,16 @@ impl Peer {
     }
 }
 
+/// Files may be dragged over the edge right now. Releasing the button before
+/// that drag was cancelled would drop them at the edge of this screen.
+async fn file_drag_identified() {
+    const LIMIT: Duration = Duration::from_millis(500);
+    let start = Instant::now();
+    while input_capture::file_drag::is_identifying() && start.elapsed() < LIMIT {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 struct ListenTask {
     listener: LanMouseListener,
     emulation_proxy: InputEmulationProxy,
@@ -270,10 +284,13 @@ impl ListenTask {
                     EmulationRequest::Release(addr) => {
                         if let Some(peer) = peers.get_mut(&addr) {
                             // its key-up events are no longer accepted
-                            if std::mem::take(&mut peer.entered) {
+                            let entered = std::mem::take(&mut peer.entered);
+                            self.listener.reply(addr, peer.rejection()).await;
+                            if entered {
+                                self.event_tx.send(EmulationEvent::PointerReturned { addr }).expect("channel closed");
+                                file_drag_identified().await;
                                 self.emulation_proxy.remove(peer.handle);
                             }
-                            self.listener.reply(addr, peer.rejection()).await;
                         }
                     }
                     EmulationRequest::ChangePort(port) => {

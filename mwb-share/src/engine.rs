@@ -83,6 +83,7 @@ enum Command {
     Settings(Settings),
     Peers(Vec<Peer>),
     Crossed(Peer),
+    Drop(Peer, Vec<PathBuf>),
 }
 
 /// Handle to the running engine. Dropping it stops everything
@@ -179,6 +180,11 @@ impl Engine {
     pub fn crossed(&self, peer: Peer) {
         self.send(Command::Crossed(peer));
     }
+
+    /// Files were dropped on this peer.
+    pub fn drop_files(&self, peer: Peer, paths: Vec<PathBuf>) {
+        self.send(Command::Drop(peer, paths));
+    }
 }
 
 impl Drop for Engine {
@@ -230,6 +236,7 @@ impl State {
                     Some(Command::Settings(settings)) => self.set_settings(settings).await,
                     Some(Command::Peers(peers)) => self.peers = peers,
                     Some(Command::Crossed(peer)) => self.deliver(&peer),
+                    Some(Command::Drop(peer, paths)) => self.drop_files(peer, paths),
                 },
                 Some(content) = changed.recv() => self.copied(content),
                 Some(event) = events.recv() => self.received(event),
@@ -336,12 +343,25 @@ impl State {
             _ => &mut self.clips,
         };
         set.spawn(async move {
-            let result = send(&sender, &peer, &content, &updates).await;
+            let result = send(&sender, &peer, &content, false, &updates).await;
             match &result {
                 Ok(addr) => log::info!("sent {content:?} to {addr}"),
                 Err(e) => log::warn!("could not send {content:?} to {:?}: {e}", peer.addrs),
             }
             let _ = done.send((generation, peer.ips().collect(), result.is_ok()));
+        });
+    }
+
+    /// The user asked for this, so it does not depend on the clipboard setting.
+    fn drop_files(&mut self, peer: Peer, paths: Vec<PathBuf>) {
+        let sender = self.sender.clone();
+        let updates = self.updates.clone();
+        self.files.spawn(async move {
+            let files = Content::Files(paths);
+            match send(&sender, &peer, &files, true, &updates).await {
+                Ok(addr) => log::info!("dropped {files:?} on {addr}"),
+                Err(e) => log::warn!("could not drop {files:?} on {:?}: {e}", peer.addrs),
+            }
         });
     }
 
@@ -351,9 +371,11 @@ impl State {
             ShareEvent::Image { width, height, rgba, .. } => {
                 self.apply(Content::Image { width, height, rgba })
             }
-            ShareEvent::FilesStarted { id, from, count, total_bytes } => {
+            ShareEvent::FilesStarted { id, from, dropped, count, total_bytes } => {
                 log::info!("receiving {count} file(s), {total_bytes} bytes");
-                let _ = self.board.send(BoardCommand::TransferStarted(id));
+                if !dropped {
+                    let _ = self.board.send(BoardCommand::TransferStarted(id));
+                }
                 let transfer = Transfer {
                     id,
                     incoming: true,
@@ -412,6 +434,7 @@ async fn send(
     sender: &Sender,
     peer: &Peer,
     content: &Content,
+    dropped: bool,
     updates: &UnboundedSender<Update>,
 ) -> io::Result<SocketAddr> {
     let fingerprint = peer.fingerprint.as_deref();
@@ -445,7 +468,7 @@ async fn send(
                         report(&transfer);
                     }
                 };
-                sender.send_files(addr, fingerprint, paths.clone(), progress).await
+                sender.send_files(addr, fingerprint, paths.clone(), dropped, progress).await
             }
         };
         match result {
@@ -595,6 +618,37 @@ mod tests {
         a.engine.crossed(b.peer.clone());
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(std::fs::read_dir(&downloads).unwrap().count(), 1, "sent twice");
+    }
+
+    #[test]
+    fn dropped_files_do_not_touch_the_clipboard() {
+        // works without a shared clipboard on either side
+        let (mut a, b) = office(true);
+        let off = |c: &Computer| {
+            c.engine.set_settings(Settings {
+                port: c.peer.addrs[0].port(),
+                download_dir: c.dir.path().join("MouseWithoutBorders"),
+                clipboard: false,
+            })
+        };
+        off(&a);
+        b.board.copy(text("mine"));
+        let src = tempfile::tempdir().unwrap();
+        let file = src.path().join("rapor.txt");
+        std::fs::write(&file, b"icerik").unwrap();
+        a.engine.drop_files(b.peer.clone(), vec![file.clone()]);
+        let mut done = false;
+        eventually("drop is finished", || {
+            while let Ok(update) = a.updates.try_recv() {
+                done |= matches!(update, Update::Transfer(t) if t.state == TransferState::Done(vec![]));
+            }
+            done
+        });
+        let received = b.dir.path().join("MouseWithoutBorders").join("rapor.txt");
+        assert_eq!(std::fs::read(received).unwrap(), b"icerik");
+        assert!(file.exists(), "the original is gone");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(b.board.content(), Some(text("mine")));
     }
 
     #[test]

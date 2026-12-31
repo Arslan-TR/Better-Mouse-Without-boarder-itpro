@@ -10,6 +10,7 @@ use tokio::sync::mpsc::{Receiver, channel};
 use super::{Capture, CaptureError, CaptureEvent, Position};
 
 mod display_util;
+pub(crate) mod drop_window;
 mod event_thread;
 
 pub struct WindowsInputCapture {

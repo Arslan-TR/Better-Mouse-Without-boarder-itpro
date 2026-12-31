@@ -5,6 +5,7 @@ use crate::{
     connect::LanMouseConnection,
     crypto,
     dns::{DnsEvent, DnsResolver},
+    drag::{DragTracker, Recipient},
     emulation::{Emulation, EmulationEvent},
     listen::{LanMouseListener, ListenerCreationError},
     share::{Share, ShareEvent},
@@ -79,6 +80,7 @@ pub struct Service {
     hooks: HookCommands,
     /// clipboard and file sharing
     share: Share,
+    drag: DragTracker,
     /// unknown devices that were reported recently
     recent_attempts: HashMap<String, Instant>,
     shutdown: Notify,
@@ -127,6 +129,15 @@ fn to_capture_window_id(
     });
     #[cfg(not(libei_capture))]
     handle.and(None)
+}
+
+fn to_ipc_pos(pos: input_capture::Position) -> Position {
+    match pos {
+        input_capture::Position::Left => Position::Left,
+        input_capture::Position::Right => Position::Right,
+        input_capture::Position::Top => Position::Top,
+        input_capture::Position::Bottom => Position::Bottom,
+    }
 }
 
 impl Service {
@@ -209,6 +220,7 @@ impl Service {
             notify_window_id,
             hooks: HookCommands::default(),
             share,
+            drag: Default::default(),
             recent_attempts: Default::default(),
             shutdown: Default::default(),
         };
@@ -362,6 +374,11 @@ impl Service {
                     self.notify_frontend(FrontendEvent::ConnectionAttempt { fingerprint });
                 }
             }
+            ShareEvent::Drag(drag) => {
+                if let Some((recipient, paths)) = self.drag.handle(drag) {
+                    self.drop_files(recipient, paths);
+                }
+            }
             ShareEvent::Update(mwb_share::Update::Listening(listening)) => {
                 self.share.set_listening(listening);
                 self.notify_share_status();
@@ -370,6 +387,24 @@ impl Service {
                 let event =
                     crate::share::to_frontend(transfer, &self.authorized_keys.read().expect("lock"));
                 self.notify_frontend(event);
+            }
+        }
+    }
+
+    fn drop_files(&self, recipient: Recipient, paths: Vec<PathBuf>) {
+        match recipient {
+            Recipient::ClientAt(pos) => {
+                let client = self.client_manager.client_at(to_ipc_pos(pos));
+                if let Some(client) = client.and_then(|c| self.client_manager.get_state(c)) {
+                    self.share.drop_on_client(&client, paths);
+                }
+            }
+            Recipient::Controller(addr) => {
+                let mut devices = self.incoming_conn_info.values();
+                if let Some(device) = devices.find(|i| i.addr == addr) {
+                    self.share
+                        .drop_on_incoming(addr, &device.fingerprint, self.port, paths);
+                }
             }
         }
     }
@@ -511,6 +546,11 @@ impl Service {
                     self.update_incoming(addr, pos, fingerprint);
                 }
             }
+            EmulationEvent::PointerReturned { addr } => {
+                if let Some((recipient, paths)) = self.drag.returned_to(addr) {
+                    self.drop_files(recipient, paths);
+                }
+            }
             EmulationEvent::Disconnected { addr } => {
                 self.share.disconnected(addr);
                 if let Some(addr) = self.remove_incoming(addr) {
@@ -564,6 +604,7 @@ impl Service {
             ICaptureEvent::CaptureBegin(handle) => {
                 // we entered the capture zone for an incoming connection
                 // => notify it that its capture should be released
+                self.drag.crossing();
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
                     self.emulation.send_leave_event(incoming.addr);
                     self.share

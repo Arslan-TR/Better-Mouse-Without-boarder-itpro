@@ -7,6 +7,7 @@ pub mod config;
 mod connect;
 mod crypto;
 mod dns;
+mod drag;
 mod emulation;
 pub mod emulation_test;
 mod listen;

@@ -15,7 +15,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sender = Sender::new(&identity, Arc::new(move |fp: &str| fp == trusted))?;
     let paths = paths.iter().map(Into::into).collect();
     sender
-        .send_files(addr.parse()?, Some(peer), paths, |_, _, _| {})
+        .send_files(addr.parse()?, Some(peer), paths, true, |_, _, _| {})
         .await?;
     println!("sent");
     Ok(())
